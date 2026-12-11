@@ -1,5 +1,8 @@
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
@@ -38,14 +41,29 @@ export async function startWhatsApp() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  let version;
+  try {
+    const waInfo = await fetchLatestWaWebVersion({});
+    version = waInfo?.version;
+  } catch {
+    try {
+      const baileysInfo = await fetchLatestBaileysVersion();
+      version = baileysInfo?.version;
+    } catch {
+      version = undefined;
+    }
+  }
+  logger.info({ version }, 'Initializing WhatsApp socket');
+
   connectionState = 'connecting';
   const sock = makeWASocket({
+    ...(version ? { version } : {}),
     auth: state,
     logger,
     printQRInTerminal: false,
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    browser: ['KTU Study Bot', 'Chrome', '1.0.0'],
+    browser: Browsers.ubuntu('Chrome'),
   });
   currentSocket = sock;
 
