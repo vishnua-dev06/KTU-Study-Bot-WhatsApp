@@ -68,11 +68,26 @@ export async function startWhatsApp() {
   currentSocket = sock;
 
   sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
+  const pairingPhone = (process.env.WHATSAPP_PAIRING_PHONE || '').replace(/\D/g, '');
+  let pairingRequested = false;
+
+  sock.ev.on('connection.update', async ({ connection, qr, lastDisconnect }) => {
     if (qr) {
       connectionState = 'qr_pending';
-      console.log('\nScan this QR from WhatsApp -> Linked Devices -> Link a Device');
-      qrcode.generate(qr, { small: true });
+      if (pairingPhone && !state.creds.registered && !pairingRequested) {
+        pairingRequested = true;
+        try {
+          const code = await sock.requestPairingCode(pairingPhone);
+          const formatted = code?.match(/.{1,4}/g)?.join('-') || code;
+          console.log(`\nWhatsApp Pairing Code (enter on phone -> Linked Devices -> Link with phone number): ${formatted}\n`);
+        } catch (err) {
+          logger.error({ err }, 'Failed to request pairing code; falling back to QR');
+          qrcode.generate(qr, { small: true });
+        }
+      } else if (!pairingPhone) {
+        console.log('\nScan this QR from WhatsApp -> Linked Devices -> Link a Device');
+        qrcode.generate(qr, { small: true });
+      }
     }
     if (connection === 'open') {
       connectionState = 'open';
