@@ -1,15 +1,11 @@
 services:
-  postgres:
-    image: postgres:16-alpine
+  mongodb:
+    image: mongo:7
     restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-ktu}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_DB_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB:-ktu_study_bot}
     volumes:
-      - pg_data:/var/lib/postgresql/data
+      - mongo_data:/data/db
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ktu} -d ${POSTGRES_DB:-ktu_study_bot}"]
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -20,10 +16,11 @@ services:
       dockerfile: backend/Dockerfile
     restart: unless-stopped
     depends_on:
-      postgres:
+      mongodb:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-ktu}:${POSTGRES_PASSWORD:-CHANGE_ME_DB_PASSWORD}@postgres:5432/${POSTGRES_DB:-ktu_study_bot}
+      DATABASE_URL: mongodb://mongodb:27017/ktu_study_bot
+      MONGODB_DB_NAME: ktu_study_bot
       INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
       WHATSAPP_ADMINS: ${WHATSAPP_ADMINS}
       STORAGE_DIR: /app/storage
@@ -59,6 +56,6 @@ services:
       - wa_auth:/app/auth_info_baileys
 
 volumes:
-  pg_data:
+  mongo_data:
   ktu_storage:
   wa_auth:

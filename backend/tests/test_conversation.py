@@ -9,7 +9,7 @@ def run(coro):
 
 
 def test_full_student_navigation_and_missing_request(fake_env):
-    pool, _ = fake_env
+    fake_db, _ = fake_env
     jid = "919876543210@s.whatsapp.net"
 
     r1 = run(process_message(jid, "Student A", "Hi", message_id="m1"))
@@ -35,7 +35,7 @@ def test_full_student_navigation_and_missing_request(fake_env):
     # Choose Notes (none uploaded -> records request & notifies admin)
     r7 = run(process_message(jid, "Student A", "1", message_id="m7"))
     assert "No NOTES resource is available" in r7["messages"][0]["text"]
-    assert len(pool.db.resource_requests) == 1
+    assert len(fake_db.resource_requests.docs) == 1
     assert r7["notifications"][0]["jid"] == "919999999999@s.whatsapp.net"
 
 
@@ -84,7 +84,7 @@ def test_search_and_notes_shortcuts(fake_env):
 
 
 def test_duplicate_message_id_and_session_expiry(fake_env):
-    pool, _ = fake_env
+    fake_db, _ = fake_env
     jid = "919333333333@s.whatsapp.net"
 
     first = run(process_message(jid, "S", "Hi", message_id="dup-1"))
@@ -96,7 +96,7 @@ def test_duplicate_message_id_and_session_expiry(fake_env):
 
     # Simulate stale session (> 24h)
     run(process_message(jid, "S", "1", message_id="m-step"))
-    pool.db.conversations[jid]["updated_at"] = datetime.now(timezone.utc) - timedelta(
+    fake_db.conversations.docs[0]["updated_at"] = datetime.now(timezone.utc) - timedelta(
         hours=30
     )
     expired_resp = run(process_message(jid, "S", "1", message_id="m-after"))

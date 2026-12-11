@@ -38,10 +38,11 @@ This guide explains how to deploy **KTU Study Bot (WhatsApp-only)** on **Render 
 
 ## Option B: Manual Service-by-Service Setup
 
-### Step 1: Create PostgreSQL (Free)
-1. Render Dashboard -> **New + -> PostgreSQL**.
-2. Name: `ktu-study-bot-db`, Plan: **Free**.
-3. Copy the **Internal Database URL** (for backend on Render) or **External Database URL** (if testing from outside Render; append `?sslmode=require` if not present).
+### Step 1: Prepare MongoDB Atlas (Free M0)
+1. Create a free **M0 Cluster** on [MongoDB Atlas](https://www.mongodb.com/atlas).
+2. In **Network Access**, allow `0.0.0.0/0` (required for Render's dynamic outbound IPs).
+3. In **Database Access**, create a database user with an alphanumeric password.
+4. Copy the **Drivers (Python)** connection string (`mongodb+srv://...`).
 
 ### Step 2: Create FastAPI Backend Web Service (Free)
 1. Render Dashboard -> **New + -> Web Service**.
@@ -55,7 +56,8 @@ This guide explains how to deploy **KTU Study Bot (WhatsApp-only)** on **Render 
    - **Health Check Path**: `/health`
 4. Add Environment Variables:
    - `PYTHON_VERSION` = `3.12.10`
-   - `DATABASE_URL` = *(Internal Database URL from Step 1)*
+   - `DATABASE_URL` = *(your `mongodb+srv://...` URI from Step 1)*
+   - `MONGODB_DB_NAME` = `ktu_study_bot`
    - `INTERNAL_API_TOKEN` = *(your generated secret)*
    - `WHATSAPP_ADMINS` = `919876543210`
    - `STORAGE_DIR` = `./storage`

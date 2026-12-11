@@ -5,10 +5,10 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-import asyncpg
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from pymongo.errors import DuplicateKeyError
 
 from app.config import (
     INTERNAL_API_TOKEN,
@@ -18,7 +18,7 @@ from app.config import (
     RATE_LIMIT_WINDOW_SECONDS,
     STORAGE_DIR,
 )
-from app.database.db import close, connect, get_pool
+from app.database.db import close, connect, get_db
 from app.services.chatbot import (
     EXTENSION_MIME_MAP,
     process_message,
@@ -56,7 +56,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="KTU Study Bot WhatsApp Backend",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -79,9 +79,8 @@ def authorize(value: str) -> None:
 async def health():
     db_status = "unknown"
     try:
-        pool = get_pool()
-        async with pool.acquire() as conn:
-            await conn.fetchval("SELECT 1")
+        db = get_db()
+        await db.command("ping")
         db_status = "connected"
     except Exception:
         db_status = "unavailable"
@@ -157,7 +156,7 @@ async def upload(
             state,
             admin_identity or None,
         )
-    except asyncpg.UniqueViolationError:
+    except DuplicateKeyError:
         target.unlink(missing_ok=True)
         return reply(
             f"⚠️ This exact file is already uploaded for *{state['subject'].upper()}* ({state['category']})."
@@ -173,13 +172,9 @@ async def download_file(
     resource_id: int, authorization: str = Header(default="")
 ):
     authorize(authorization)
-    p = get_pool()
-    async with p.acquire() as c:
-        row = await c.fetchrow(
-            "SELECT storage_path, file_name, mime_type FROM resources WHERE id = $1",
-            resource_id,
-        )
-    if not row or not row["storage_path"]:
+    db = get_db()
+    row = await db.resources.find_one({"id": resource_id})
+    if not row or not row.get("storage_path"):
         raise HTTPException(status_code=404, detail="Resource file not found")
 
     path = Path(row["storage_path"]).resolve()
@@ -191,6 +186,6 @@ async def download_file(
     if not path.is_file():
         raise HTTPException(status_code=404, detail="File missing on disk")
 
-    file_name = row["file_name"] or path.name
-    mime_type = resolve_mime_type(file_name, row["mime_type"])
+    file_name = row.get("file_name") or path.name
+    mime_type = resolve_mime_type(file_name, row.get("mime_type"))
     return FileResponse(path=path, filename=file_name, media_type=mime_type)

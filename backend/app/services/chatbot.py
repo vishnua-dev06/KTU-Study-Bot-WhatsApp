@@ -1,23 +1,21 @@
-import json
 import logging
 import mimetypes
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import asyncpg
+from pymongo.errors import DuplicateKeyError
 
 from app.config import ADMINS, SESSION_TTL_HOURS, STORAGE_DIR
 from app.core.catalog import (
     BRANCHES,
-    CATEGORIES,
     SCHEMES,
     match_subject_in_list,
     parse_subject,
     search_subject,
     subject_rows,
 )
-from app.database.db import get_pool
+from app.database.db import get_db, next_sequence
 
 logger = logging.getLogger(__name__)
 
@@ -145,19 +143,18 @@ def reply(*texts: str, notifications: list[dict] | None = None) -> dict:
 async def is_duplicate_message(message_id: str | None, jid: str) -> bool:
     if not message_id:
         return False
-    p = get_pool()
-    async with p.acquire() as c:
-        row = await c.fetchrow(
-            """
-            INSERT INTO processed_messages(message_id, platform_user_id)
-            VALUES($1, $2)
-            ON CONFLICT (message_id) DO NOTHING
-            RETURNING message_id
-            """,
-            message_id,
-            jid,
+    db = get_db()
+    try:
+        await db.processed_messages.insert_one(
+            {
+                "message_id": message_id,
+                "platform_user_id": jid,
+                "created_at": datetime.now(timezone.utc),
+            }
         )
-    return row is None
+        return False
+    except DuplicateKeyError:
+        return True
 
 
 async def is_admin_user(jid: str, admin_identity: str | None = None) -> bool:
@@ -166,12 +163,11 @@ async def is_admin_user(jid: str, admin_identity: str | None = None) -> bool:
         return False
     if phone in ADMINS:
         return True
-    p = get_pool()
-    async with p.acquire() as c:
-        active = await c.fetchval(
-            "SELECT is_active FROM admin_users WHERE phone_number = $1", phone
-        )
-    return bool(active)
+    db = get_db()
+    row = await db.admin_users.find_one(
+        {"phone_number": phone, "is_active": True}
+    )
+    return row is not None
 
 
 async def log_audit(
@@ -181,49 +177,43 @@ async def log_audit(
     target_id: str | None = None,
     details: dict | None = None,
 ) -> None:
-    p = get_pool()
-    async with p.acquire() as c:
-        await c.execute(
-            """
-            INSERT INTO audit_logs(actor_id, action, target_type, target_id, details)
-            VALUES($1, $2, $3, $4, $5::jsonb)
-            """,
-            actor_id,
-            action,
-            target_type,
-            target_id,
-            json.dumps(details or {}),
-        )
+    db = get_db()
+    await db.audit_logs.insert_one(
+        {
+            "actor_id": actor_id,
+            "action": action,
+            "target_type": target_type,
+            "target_id": target_id,
+            "details": details or {},
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
 
 
 async def save_user(jid: str, name: str | None = None) -> None:
-    p = get_pool()
-    async with p.acquire() as c:
-        await c.execute(
-            """
-            INSERT INTO platform_users(platform_user_id, display_name)
-            VALUES($1, $2)
-            ON CONFLICT(platform_user_id) DO UPDATE SET
-                display_name = COALESCE(EXCLUDED.display_name, platform_users.display_name),
-                last_seen_at = NOW()
-            """,
-            jid,
-            name,
-        )
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    update: dict = {
+        "$set": {"last_seen_at": now},
+        "$setOnInsert": {"platform_user_id": jid, "created_at": now},
+    }
+    if name is not None:
+        update["$set"]["display_name"] = name
+    else:
+        update["$setOnInsert"]["display_name"] = None
+    await db.platform_users.update_one(
+        {"platform_user_id": jid}, update, upsert=True
+    )
 
 
 async def get_state(jid: str) -> tuple[dict, bool]:
     """Return (state_dict, expired_bool)."""
-    p = get_pool()
-    async with p.acquire() as c:
-        row = await c.fetchrow(
-            "SELECT state, updated_at FROM conversations WHERE platform_user_id = $1",
-            jid,
-        )
+    db = get_db()
+    row = await db.conversations.find_one({"platform_user_id": jid})
     if not row:
         return {}, False
-    state = dict(row["state"]) if row["state"] else {}
-    updated_at = row["updated_at"]
+    state = dict(row.get("state") or {})
+    updated_at = row.get("updated_at")
     if (
         updated_at is not None
         and state.get("step", "home") != "home"
@@ -238,70 +228,58 @@ async def get_state(jid: str) -> tuple[dict, bool]:
 
 
 async def set_state(jid: str, state: dict) -> None:
-    p = get_pool()
-    async with p.acquire() as c:
-        await c.execute(
-            """
-            INSERT INTO conversations(platform_user_id, state)
-            VALUES($1, $2::jsonb)
-            ON CONFLICT(platform_user_id) DO UPDATE SET
-                state = EXCLUDED.state,
-                updated_at = NOW()
-            """,
-            jid,
-            json.dumps(state),
-        )
+    db = get_db()
+    await db.conversations.update_one(
+        {"platform_user_id": jid},
+        {
+            "$set": {"state": state, "updated_at": datetime.now(timezone.utc)},
+            "$setOnInsert": {"platform_user_id": jid},
+        },
+        upsert=True,
+    )
 
 
 async def resource_rows(
     category: str, year: str, branch: str, semester: str, subject: str
-):
-    p = get_pool()
-    async with p.acquire() as c:
-        return await c.fetch(
-            """
-            SELECT id, storage_path, file_name, mime_type, video_url
-            FROM resources
-            WHERE category = $1 AND year = $2 AND branch = $3 AND semester = $4 AND subject = $5
-            ORDER BY id
-            """,
-            category,
-            year,
-            branch,
-            semester,
-            subject.lower(),
-        )
+) -> list[dict]:
+    db = get_db()
+    cursor = db.resources.find(
+        {
+            "category": category,
+            "year": year,
+            "branch": branch,
+            "semester": semester,
+            "subject": subject.lower(),
+        }
+    ).sort("id", 1)
+    return await cursor.to_list(length=100)
 
 
 async def _admin_jids() -> list[str]:
     phones = set(ADMINS)
-    p = get_pool()
-    async with p.acquire() as c:
-        rows = await c.fetch(
-            "SELECT phone_number FROM admin_users WHERE is_active = TRUE"
-        )
-        for r in rows:
-            phones.add(r["phone_number"])
+    db = get_db()
+    cursor = db.admin_users.find({"is_active": True})
+    for r in await cursor.to_list(length=200):
+        phones.add(r["phone_number"])
     return [f"{ph}@s.whatsapp.net" for ph in sorted(phones) if ph]
 
 
 async def record_missing_request(
     jid: str, category: str, year: str, branch: str, semester: str, subject: str
 ) -> list[dict]:
-    p = get_pool()
-    async with p.acquire() as c:
-        await c.execute(
-            """
-            INSERT INTO resource_requests(platform_user_id, category, year, branch, semester, subject)
-            VALUES($1, $2, $3, $4, $5, $6)
-            """,
-            jid,
-            category,
-            year,
-            branch,
-            semester,
-            subject.lower(),
-        )
+    db = get_db()
+    await db.resource_requests.insert_one(
+        {
+            "platform_user_id": jid,
+            "category": category,
+            "year": year,
+            "branch": branch,
+            "semester": semester,
+            "subject": subject.lower(),
+            "status": "open",
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
     admin_jids = await _admin_jids()
     notice = (
         f"📩 *New Resource Request*\n"
@@ -343,21 +321,21 @@ async def deliver_resources(jid: str, state: dict, category: str) -> dict:
     delivered_count = 0
 
     for r in rows:
-        if category == "video" and r["video_url"]:
+        if category == "video" and r.get("video_url"):
             messages.append({"type": "text", "text": "🎥 " + r["video_url"]})
             delivered_count += 1
-        elif r["storage_path"]:
+        elif r.get("storage_path"):
             path = Path(r["storage_path"]).resolve()
             try:
                 path.relative_to(storage_root)
             except ValueError:
-                logger.warning("Blocked path outside STORAGE_DIR for resource %s", r["id"])
+                logger.warning("Blocked path outside STORAGE_DIR for resource %s", r.get("id"))
                 continue
             if not path.is_file():
                 logger.warning("Missing resource file on disk: %s", path)
                 continue
-            file_name = r["file_name"] or path.name
-            mime_type = resolve_mime_type(file_name, r["mime_type"])
+            file_name = r.get("file_name") or path.name
+            mime_type = resolve_mime_type(file_name, r.get("mime_type"))
             messages.append(
                 {
                     "type": "document",
@@ -456,18 +434,16 @@ def _unlink_storage_path(storage_path: str | None) -> bool:
 async def _handle_admin_command(
     jid: str, raw: str, low: str, actor_phone: str
 ) -> dict | None:
+    db = get_db()
+
     if low in {"!admin", "admin"}:
         return reply(ADMIN_HELP)
 
     if low == "!stats":
-        p = get_pool()
-        async with p.acquire() as c:
-            users = await c.fetchval("SELECT COUNT(*) FROM platform_users")
-            resources = await c.fetchval("SELECT COUNT(*) FROM resources")
-            open_reqs = await c.fetchval(
-                "SELECT COUNT(*) FROM resource_requests WHERE status = 'open'"
-            )
-            processed = await c.fetchval("SELECT COUNT(*) FROM processed_messages")
+        users = await db.platform_users.count_documents({})
+        resources = await db.resources.count_documents({})
+        open_reqs = await db.resource_requests.count_documents({"status": "open"})
+        processed = await db.processed_messages.count_documents({})
         return reply(
             f"📊 *Admin statistics*\n"
             f"Users: {users}\n"
@@ -477,59 +453,53 @@ async def _handle_admin_command(
         )
 
     if low == "!requests":
-        p = get_pool()
-        async with p.acquire() as c:
-            rows = await c.fetch(
-                """
-                SELECT subject, category, year, branch, semester, COUNT(*) AS total
-                FROM resource_requests
-                WHERE status = 'open'
-                GROUP BY subject, category, year, branch, semester
-                ORDER BY total DESC
-                LIMIT 20
-                """
-            )
+        cursor = db.resource_requests.aggregate(
+            [
+                {"$match": {"status": "open"}},
+                {
+                    "$group": {
+                        "_id": {
+                            "subject": "$subject",
+                            "category": "$category",
+                            "year": "$year",
+                            "branch": "$branch",
+                            "semester": "$semester",
+                        },
+                        "total": {"$sum": 1},
+                    }
+                },
+                {"$sort": {"total": -1}},
+                {"$limit": 20},
+            ]
+        )
+        rows = await cursor.to_list(length=20)
         if not rows:
             return reply("📭 No open missing-resource requests.")
         lines = ["📩 *Open Resource Requests*\n"]
         for i, r in enumerate(rows, 1):
+            k = r["_id"]
             lines.append(
-                f"{i}. *{r['subject'].upper()}* ({r['category']}) — "
-                f"{r['year']} · {r['branch'].upper()} · {r['semester'].upper()} [{r['total']}x]"
+                f"{i}. *{k['subject'].upper()}* ({k['category']}) — "
+                f"{k['year']} · {k['branch'].upper()} · {k['semester'].upper()} [{r['total']}x]"
             )
         return reply("\n".join(lines))
 
     if low == "!list" or low.startswith("!list "):
         branch_filter = raw[5:].strip().lower()
-        p = get_pool()
-        async with p.acquire() as c:
-            if branch_filter:
-                rows = await c.fetch(
-                    """
-                    SELECT id, category, year, branch, semester, subject, file_name
-                    FROM resources
-                    WHERE branch = $1
-                    ORDER BY year, branch, semester, subject, id
-                    LIMIT 50
-                    """,
-                    branch_filter,
-                )
-            else:
-                rows = await c.fetch(
-                    """
-                    SELECT id, category, year, branch, semester, subject, file_name
-                    FROM resources
-                    ORDER BY year, branch, semester, subject, id
-                    LIMIT 50
-                    """
-                )
+        query = {"branch": branch_filter} if branch_filter else {}
+        cursor = (
+            db.resources.find(query)
+            .sort([("year", 1), ("branch", 1), ("semester", 1), ("subject", 1), ("id", 1)])
+            .limit(50)
+        )
+        rows = await cursor.to_list(length=50)
         if not rows:
             return reply("No resources uploaded.")
         lines = ["📚 *Resources*\n"]
         for r in rows:
             lines.append(
                 f"#{r['id']} · {r['category']} · {r['year']} · {r['branch']} · "
-                f"{r['semester']} · {r['subject']} ({r['file_name'] or 'file'})"
+                f"{r['semester']} · {r['subject']} ({r.get('file_name') or 'file'})"
             )
         return reply("\n".join(lines))
 
@@ -564,17 +534,12 @@ async def _handle_admin_command(
 
     if low.startswith("!delete "):
         parts = raw.split(maxsplit=5)
-        p = get_pool()
         if len(parts) == 3 and parts[1].lower() == "id" and parts[2].isdigit():
             res_id = int(parts[2])
-            async with p.acquire() as c:
-                row = await c.fetchrow(
-                    "DELETE FROM resources WHERE id = $1 RETURNING id, storage_path",
-                    res_id,
-                )
+            row = await db.resources.find_one_and_delete({"id": res_id})
             if not row:
                 return reply(f"⚠️ No resource found with ID #{res_id}.")
-            removed_file = _unlink_storage_path(row["storage_path"])
+            removed_file = _unlink_storage_path(row.get("storage_path"))
             await log_audit(
                 actor_phone,
                 "delete_resource_by_id",
@@ -589,20 +554,17 @@ async def _handle_admin_command(
                 "Usage: `!delete notes 2024 ece sem3 pcect302` or `!delete id 12`"
             )
         _, cat, year, branch, sem, subject = parts
-        async with p.acquire() as c:
-            rows = await c.fetch(
-                """
-                DELETE FROM resources
-                WHERE category = $1 AND year = $2 AND branch = $3 AND semester = $4 AND subject = $5
-                RETURNING id, storage_path
-                """,
-                cat.lower(),
-                year,
-                branch.lower(),
-                sem.lower(),
-                subject.lower(),
-            )
-        unlinked = sum(1 for r in rows if _unlink_storage_path(r["storage_path"]))
+        filt = {
+            "category": cat.lower(),
+            "year": year,
+            "branch": branch.lower(),
+            "semester": sem.lower(),
+            "subject": subject.lower(),
+        }
+        rows = await db.resources.find(filt).to_list(length=500)
+        if rows:
+            await db.resources.delete_many(filt)
+        unlinked = sum(1 for r in rows if _unlink_storage_path(r.get("storage_path")))
         await log_audit(
             actor_phone,
             "delete_resources",
@@ -618,11 +580,9 @@ async def _handle_admin_command(
         msg_body = raw[11:].strip()
         if not msg_body:
             return reply("Usage: `!broadcast <message text>`")
-        p = get_pool()
-        async with p.acquire() as c:
-            user_count = await c.fetchval(
-                "SELECT COUNT(*) FROM platform_users WHERE platform_user_id <> $1", jid
-            )
+        user_count = await db.platform_users.count_documents(
+            {"platform_user_id": {"$ne": jid}}
+        )
         await set_state(
             jid,
             {"step": "await_broadcast_confirm", "broadcast_text": msg_body},
@@ -638,17 +598,17 @@ async def _handle_admin_command(
         target = normalize_phone(raw[10:])
         if len(target) < 8:
             return reply("Provide a valid international phone number (digits only).")
-        p = get_pool()
-        async with p.acquire() as c:
-            await c.execute(
-                """
-                INSERT INTO admin_users(phone_number, added_by, is_active)
-                VALUES($1, $2, TRUE)
-                ON CONFLICT(phone_number) DO UPDATE SET is_active = TRUE, added_by = $2
-                """,
-                target,
-                actor_phone,
-            )
+        await db.admin_users.update_one(
+            {"phone_number": target},
+            {
+                "$set": {"is_active": True, "added_by": actor_phone},
+                "$setOnInsert": {
+                    "phone_number": target,
+                    "created_at": datetime.now(timezone.utc),
+                },
+            },
+            upsert=True,
+        )
         await log_audit(actor_phone, "add_admin", "admin_user", target)
         return reply(f"✅ Added admin `{target}`.")
 
@@ -656,12 +616,10 @@ async def _handle_admin_command(
         target = normalize_phone(raw[13:])
         if target in ADMINS:
             return reply("⚠️ Cannot remove an admin defined in `WHATSAPP_ADMINS` env.")
-        p = get_pool()
-        async with p.acquire() as c:
-            await c.execute(
-                "UPDATE admin_users SET is_active = FALSE WHERE phone_number = $1",
-                target,
-            )
+        await db.admin_users.update_one(
+            {"phone_number": target},
+            {"$set": {"is_active": False}},
+        )
         await log_audit(actor_phone, "remove_admin", "admin_user", target)
         return reply(f"🗑 Deactivated admin `{target}`.")
 
@@ -752,35 +710,39 @@ async def process_message(
 
     if state.get("step") == "await_upload":
         if state.get("category") == "video" and raw.startswith(("http://", "https://")):
-            p = get_pool()
+            db = get_db()
             try:
-                async with p.acquire() as c:
-                    await c.execute(
-                        """
-                        INSERT INTO resources(category, year, branch, semester, subject, video_url, file_name, uploaded_by)
-                        VALUES($1, $2, $3, $4, $5, $6, 'Video link', $7)
-                        """,
-                        state["category"],
-                        state["year"],
-                        state["branch"],
-                        state["semester"],
-                        state["subject"],
-                        raw,
-                        actor_phone,
-                    )
-                    await c.execute(
-                        """
-                        UPDATE resource_requests
-                        SET status = 'fulfilled'
-                        WHERE category = $1 AND year = $2 AND branch = $3 AND semester = $4 AND subject = $5 AND status = 'open'
-                        """,
-                        state["category"],
-                        state["year"],
-                        state["branch"],
-                        state["semester"],
-                        state["subject"],
-                    )
-            except asyncpg.UniqueViolationError:
+                res_id = await next_sequence(db, "resources")
+                await db.resources.insert_one(
+                    {
+                        "id": res_id,
+                        "category": state["category"],
+                        "year": state["year"],
+                        "branch": state["branch"],
+                        "semester": state["semester"],
+                        "subject": state["subject"],
+                        "storage_path": None,
+                        "file_name": "Video link",
+                        "mime_type": None,
+                        "file_size": None,
+                        "file_sha256": None,
+                        "video_url": raw,
+                        "uploaded_by": actor_phone,
+                        "created_at": datetime.now(timezone.utc),
+                    }
+                )
+                await db.resource_requests.update_many(
+                    {
+                        "category": state["category"],
+                        "year": state["year"],
+                        "branch": state["branch"],
+                        "semester": state["semester"],
+                        "subject": state["subject"],
+                        "status": "open",
+                    },
+                    {"$set": {"status": "fulfilled"}},
+                )
+            except DuplicateKeyError:
                 await set_state(jid, {"step": "home"})
                 return reply("⚠️ That video URL is already saved for this subject.")
             await log_audit(
@@ -799,12 +761,10 @@ async def process_message(
     if state.get("step") == "await_broadcast_confirm":
         if raw == "CONFIRM" and is_admin:
             msg_body = state.get("broadcast_text", "")
-            p = get_pool()
-            async with p.acquire() as c:
-                rows = await c.fetch(
-                    "SELECT platform_user_id FROM platform_users WHERE platform_user_id <> $1",
-                    jid,
-                )
+            db = get_db()
+            rows = await db.platform_users.find(
+                {"platform_user_id": {"$ne": jid}}
+            ).to_list(length=5000)
             notifications = [
                 {"jid": r["platform_user_id"], "text": f"📢 *Announcement*\n\n{msg_body}"}
                 for r in rows
@@ -848,7 +808,6 @@ async def process_message(
             return reply(HELP)
         if low == "admin" and is_admin:
             return reply(ADMIN_HELP)
-        # Direct subject search fallback from home
         if len(raw) >= 3:
             found = search_subject(raw)
             if found:
@@ -957,16 +916,19 @@ async def process_message(
 
 
 async def _trending_reply() -> dict:
-    p = get_pool()
-    async with p.acquire() as c:
-        rows = await c.fetch(
-            "SELECT subject, COUNT(*) AS total FROM resource_requests GROUP BY subject ORDER BY total DESC LIMIT 10"
-        )
+    db = get_db()
+    rows = await db.resource_requests.aggregate(
+        [
+            {"$group": {"_id": "$subject", "total": {"$sum": 1}}},
+            {"$sort": {"total": -1}},
+            {"$limit": 10},
+        ]
+    ).to_list(length=10)
     text = (
         "📈 *Trending requests*\n\n"
         + (
             "\n".join(
-                f"{i}. {r['subject'].upper()} — {r['total']}"
+                f"{i}. {r['_id'].upper()} — {r['total']}"
                 for i, r in enumerate(rows, 1)
             )
             if rows
@@ -1037,40 +999,37 @@ async def save_uploaded_file(
     admin_identity: str | None = None,
 ) -> dict:
     actor_phone = normalize_phone(admin_identity or jid)
-    p = get_pool()
-    async with p.acquire() as c:
-        await c.execute(
-            """
-            INSERT INTO resources(
-                category, year, branch, semester, subject,
-                storage_path, file_name, mime_type, file_size, file_sha256, uploaded_by
-            )
-            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            """,
-            state["category"],
-            state["year"],
-            state["branch"],
-            state["semester"],
-            state["subject"],
-            file_path,
-            filename,
-            mime_type,
-            file_size,
-            file_sha256,
-            actor_phone,
-        )
-        await c.execute(
-            """
-            UPDATE resource_requests
-            SET status = 'fulfilled'
-            WHERE category = $1 AND year = $2 AND branch = $3 AND semester = $4 AND subject = $5 AND status = 'open'
-            """,
-            state["category"],
-            state["year"],
-            state["branch"],
-            state["semester"],
-            state["subject"],
-        )
+    db = get_db()
+    res_id = await next_sequence(db, "resources")
+    await db.resources.insert_one(
+        {
+            "id": res_id,
+            "category": state["category"],
+            "year": state["year"],
+            "branch": state["branch"],
+            "semester": state["semester"],
+            "subject": state["subject"],
+            "storage_path": file_path,
+            "file_name": filename,
+            "mime_type": mime_type,
+            "file_size": file_size,
+            "file_sha256": file_sha256,
+            "video_url": None,
+            "uploaded_by": actor_phone,
+            "created_at": datetime.now(timezone.utc),
+        }
+    )
+    await db.resource_requests.update_many(
+        {
+            "category": state["category"],
+            "year": state["year"],
+            "branch": state["branch"],
+            "semester": state["semester"],
+            "subject": state["subject"],
+            "status": "open",
+        },
+        {"$set": {"status": "fulfilled"}},
+    )
     await log_audit(
         actor_phone,
         "upload_file",

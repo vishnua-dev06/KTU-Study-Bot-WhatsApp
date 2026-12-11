@@ -1,10 +1,9 @@
-import json
+import copy
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
-import asyncpg
 import pytest
+from pymongo.errors import DuplicateKeyError
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
@@ -14,326 +13,180 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
-class FakeState:
-    def __init__(self):
-        self.platform_users: dict[str, dict] = {}
-        self.conversations: dict[str, dict] = {}
-        self.resources: list[dict] = []
-        self.next_resource_id = 1
-        self.resource_requests: list[dict] = []
-        self.next_request_id = 1
-        self.processed_messages: dict[str, dict] = {}
-        self.admin_users: dict[str, dict] = {}
-        self.audit_logs: list[dict] = []
+def _matches(doc: dict, filt: dict) -> bool:
+    for k, v in (filt or {}).items():
+        val = doc.get(k)
+        if isinstance(v, dict):
+            if "$ne" in v and val == v["$ne"]:
+                return False
+        elif val != v:
+            return False
+    return True
 
 
-class FakeConn:
-    def __init__(self, db: FakeState):
-        self.db = db
+class FakeCursor:
+    def __init__(self, docs: list[dict]):
+        self._docs = docs
 
-    async def execute(self, query: str, *args):
-        q = " ".join(query.split()).lower()
-        if q.startswith("insert into platform_users"):
-            jid, name = args[0], args[1]
-            existing = self.db.platform_users.get(jid)
-            if existing:
-                if name is not None:
-                    existing["display_name"] = name
-                existing["last_seen_at"] = datetime.now(timezone.utc)
-            else:
-                self.db.platform_users[jid] = {
-                    "platform_user_id": jid,
-                    "display_name": name,
-                    "last_seen_at": datetime.now(timezone.utc),
-                }
-            return "INSERT 0 1"
-
-        if q.startswith("insert into conversations"):
-            jid, state_json = args[0], args[1]
-            self.db.conversations[jid] = {
-                "state": json.loads(state_json),
-                "updated_at": datetime.now(timezone.utc),
-            }
-            return "INSERT 0 1"
-
-        if q.startswith("insert into resource_requests"):
-            jid, cat, year, branch, sem, subj = args
-            self.db.resource_requests.append(
-                {
-                    "id": self.db.next_request_id,
-                    "platform_user_id": jid,
-                    "category": cat,
-                    "year": year,
-                    "branch": branch,
-                    "semester": sem,
-                    "subject": subj,
-                    "status": "open",
-                    "created_at": datetime.now(timezone.utc),
-                }
+    def sort(self, key_or_list, direction=1):
+        if isinstance(key_or_list, list):
+            for k, d in reversed(key_or_list):
+                self._docs.sort(key=lambda x: str(x.get(k, "")), reverse=(d == -1))
+        else:
+            self._docs.sort(
+                key=lambda x: x.get(key_or_list, 0), reverse=(direction == -1)
             )
-            self.db.next_request_id += 1
-            return "INSERT 0 1"
+        return self
 
-        if q.startswith("update resource_requests set status = 'fulfilled'"):
-            cat, year, branch, sem, subj = args
-            for req in self.db.resource_requests:
-                if (
-                    req["category"] == cat
-                    and req["year"] == year
-                    and req["branch"] == branch
-                    and req["semester"] == sem
-                    and req["subject"] == subj
-                    and req["status"] == "open"
-                ):
-                    req["status"] = "fulfilled"
-            return "UPDATE"
+    def limit(self, n: int):
+        self._docs = self._docs[:n]
+        return self
 
-        if q.startswith("insert into resources"):
-            if "video_url" in q:
-                cat, year, branch, sem, subj, url, actor = args
-                for r in self.db.resources:
-                    if (
-                        r["category"] == cat
-                        and r["year"] == year
-                        and r["branch"] == branch
-                        and r["semester"] == sem
-                        and r["subject"] == subj
-                        and r["video_url"] == url
-                    ):
-                        raise asyncpg.UniqueViolationError("duplicate video")
-                self.db.resources.append(
-                    {
-                        "id": self.db.next_resource_id,
-                        "category": cat,
-                        "year": year,
-                        "branch": branch,
-                        "semester": sem,
-                        "subject": subj,
-                        "storage_path": None,
-                        "file_name": "Video link",
-                        "mime_type": None,
-                        "file_size": None,
-                        "file_sha256": None,
-                        "video_url": url,
-                        "uploaded_by": actor,
-                    }
-                )
-            else:
-                cat, year, branch, sem, subj, path, fname, mime, size, sha, actor = args
-                for r in self.db.resources:
-                    if (
-                        r["category"] == cat
-                        and r["year"] == year
-                        and r["branch"] == branch
-                        and r["semester"] == sem
-                        and r["subject"] == subj
-                        and r["file_sha256"] == sha
-                    ):
-                        raise asyncpg.UniqueViolationError("duplicate file")
-                self.db.resources.append(
-                    {
-                        "id": self.db.next_resource_id,
-                        "category": cat,
-                        "year": year,
-                        "branch": branch,
-                        "semester": sem,
-                        "subject": subj,
-                        "storage_path": path,
-                        "file_name": fname,
-                        "mime_type": mime,
-                        "file_size": size,
-                        "file_sha256": sha,
-                        "video_url": None,
-                        "uploaded_by": actor,
-                    }
-                )
-            self.db.next_resource_id += 1
-            return "INSERT 0 1"
+    async def to_list(self, length=None):
+        if length is None:
+            return copy.deepcopy(self._docs)
+        return copy.deepcopy(self._docs[:length])
 
-        if q.startswith("insert into admin_users"):
-            phone, actor = args
-            self.db.admin_users[phone] = {
-                "phone_number": phone,
-                "added_by": actor,
-                "is_active": True,
-            }
-            return "INSERT 0 1"
 
-        if q.startswith("update admin_users set is_active = false"):
-            phone = args[0]
-            if phone in self.db.admin_users:
-                self.db.admin_users[phone]["is_active"] = False
-            return "UPDATE 1"
+class FakeAggCursor:
+    def __init__(self, docs: list[dict]):
+        self._docs = docs
 
-        if q.startswith("insert into audit_logs"):
-            actor, action, ttype, tid, details = args
-            self.db.audit_logs.append(
-                {
-                    "actor_id": actor,
-                    "action": action,
-                    "target_type": ttype,
-                    "target_id": tid,
-                    "details": json.loads(details),
-                }
-            )
-            return "INSERT 0 1"
+    async def to_list(self, length=None):
+        return copy.deepcopy(self._docs[:length] if length else self._docs)
 
-        return "OK"
 
-    async def fetchrow(self, query: str, *args):
-        q = " ".join(query.split()).lower()
-        if q.startswith("insert into processed_messages"):
-            mid, jid = args
-            if mid in self.db.processed_messages:
-                return None
-            self.db.processed_messages[mid] = {"message_id": mid, "platform_user_id": jid}
-            return {"message_id": mid}
+class FakeCollection:
+    def __init__(self, name: str):
+        self.name = name
+        self.docs: list[dict] = []
+        self.indexes: list[dict] = []
 
-        if "from conversations where platform_user_id" in q:
-            return self.db.conversations.get(args[0])
+    async def create_index(self, keys, **kwargs):
+        self.indexes.append({"keys": keys, **kwargs})
+        return "idx"
 
-        if q.startswith("delete from resources where id ="):
-            rid = args[0]
-            for i, r in enumerate(self.db.resources):
-                if r["id"] == rid:
-                    removed = self.db.resources.pop(i)
-                    return {"id": removed["id"], "storage_path": removed["storage_path"]}
-            return None
-
-        if "from resources where id =" in q:
-            rid = args[0]
-            for r in self.db.resources:
-                if r["id"] == rid:
-                    return r
-            return None
-
+    async def find_one(self, filt: dict):
+        for d in self.docs:
+            if _matches(d, filt):
+                return copy.deepcopy(d)
         return None
 
-    async def fetch(self, query: str, *args):
-        q = " ".join(query.split()).lower()
-        if "from resources where category =" in q and not q.startswith("delete"):
-            cat, year, branch, sem, subj = args
-            return [
-                r
-                for r in self.db.resources
-                if (
-                    r["category"] == cat
-                    and r["year"] == year
-                    and r["branch"] == branch
-                    and r["semester"] == sem
-                    and r["subject"] == subj
-                )
-            ]
+    def find(self, filt: dict | None = None):
+        matched = [copy.deepcopy(d) for d in self.docs if _matches(d, filt or {})]
+        return FakeCursor(matched)
 
-        if q.startswith("delete from resources where category ="):
-            cat, year, branch, sem, subj = args
-            kept = []
-            removed = []
-            for r in self.db.resources:
+    async def insert_one(self, doc: dict):
+        if self.name == "processed_messages":
+            for d in self.docs:
+                if d.get("message_id") == doc.get("message_id"):
+                    raise DuplicateKeyError("duplicate message_id")
+        if self.name == "resources":
+            for d in self.docs:
                 if (
-                    r["category"] == cat
-                    and r["year"] == year
-                    and r["branch"] == branch
-                    and r["semester"] == sem
-                    and r["subject"] == subj
+                    d.get("category") == doc.get("category")
+                    and d.get("year") == doc.get("year")
+                    and d.get("branch") == doc.get("branch")
+                    and d.get("semester") == doc.get("semester")
+                    and d.get("subject") == doc.get("subject")
                 ):
-                    removed.append({"id": r["id"], "storage_path": r["storage_path"]})
-                else:
-                    kept.append(r)
-            self.db.resources = kept
-            return removed
+                    if doc.get("file_sha256") and d.get("file_sha256") == doc.get("file_sha256"):
+                        raise DuplicateKeyError("duplicate file")
+                    if doc.get("video_url") and d.get("video_url") == doc.get("video_url"):
+                        raise DuplicateKeyError("duplicate video")
+        self.docs.append(copy.deepcopy(doc))
+        return True
 
-        if "from resources" in q:
-            if args:
-                return [r for r in self.db.resources if r["branch"] == args[0]]
-            return list(self.db.resources)
+    async def update_one(self, filt: dict, update: dict, upsert: bool = False):
+        for d in self.docs:
+            if _matches(d, filt):
+                for k, v in update.get("$set", {}).items():
+                    d[k] = copy.deepcopy(v)
+                return
+        if upsert:
+            new_doc = dict(filt)
+            for k, v in update.get("$setOnInsert", {}).items():
+                new_doc[k] = copy.deepcopy(v)
+            for k, v in update.get("$set", {}).items():
+                new_doc[k] = copy.deepcopy(v)
+            self.docs.append(new_doc)
 
-        if "from admin_users where is_active = true" in q:
-            return [v for v in self.db.admin_users.values() if v["is_active"]]
+    async def update_many(self, filt: dict, update: dict):
+        for d in self.docs:
+            if _matches(d, filt):
+                for k, v in update.get("$set", {}).items():
+                    d[k] = copy.deepcopy(v)
 
-        if "from platform_users where platform_user_id <>" in q:
-            exclude = args[0]
-            return [
-                {"platform_user_id": k}
-                for k in self.db.platform_users
-                if k != exclude
-            ]
+    async def find_one_and_update(self, filt: dict, update: dict, upsert: bool = False, return_document=None):
+        target = None
+        for d in self.docs:
+            if _matches(d, filt):
+                target = d
+                break
+        if target is None and upsert:
+            target = dict(filt)
+            self.docs.append(target)
+        if target is not None:
+            for k, inc in update.get("$inc", {}).items():
+                target[k] = target.get(k, 0) + inc
+        return copy.deepcopy(target)
 
-        if "from resource_requests" in q and "group by subject, category" in q:
-            counts: dict[tuple, int] = {}
-            for req in self.db.resource_requests:
-                if req["status"] == "open":
-                    k = (
-                        req["subject"],
-                        req["category"],
-                        req["year"],
-                        req["branch"],
-                        req["semester"],
-                    )
-                    counts[k] = counts.get(k, 0) + 1
-            return [
-                {
-                    "subject": k[0],
-                    "category": k[1],
-                    "year": k[2],
-                    "branch": k[3],
-                    "semester": k[4],
-                    "total": v,
-                }
-                for k, v in sorted(counts.items(), key=lambda x: -x[1])
-            ]
-
-        if "from resource_requests" in q and "group by subject" in q:
-            counts_s: dict[str, int] = {}
-            for req in self.db.resource_requests:
-                counts_s[req["subject"]] = counts_s.get(req["subject"], 0) + 1
-            return [
-                {"subject": k, "total": v}
-                for k, v in sorted(counts_s.items(), key=lambda x: -x[1])
-            ]
-
-        return []
-
-    async def fetchval(self, query: str, *args):
-        q = " ".join(query.split()).lower()
-        if q == "select 1":
-            return 1
-        if "from admin_users where phone_number" in q:
-            row = self.db.admin_users.get(args[0])
-            return bool(row and row["is_active"])
-        if "count(*) from platform_users" in q:
-            if args:
-                return sum(1 for k in self.db.platform_users if k != args[0])
-            return len(self.db.platform_users)
-        if "count(*) from resources" in q:
-            return len(self.db.resources)
-        if "count(*) from resource_requests" in q:
-            return sum(1 for r in self.db.resource_requests if r["status"] == "open")
-        if "count(*) from processed_messages" in q:
-            return len(self.db.processed_messages)
-        return 0
-
-
-class _AcquireCtx:
-    def __init__(self, db: FakeState):
-        self.db = db
-
-    async def __aenter__(self):
-        return FakeConn(self.db)
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-
-class FakePool:
-    def __init__(self):
-        self.db = FakeState()
-
-    def acquire(self):
-        return _AcquireCtx(self.db)
-
-    async def close(self):
+    async def find_one_and_delete(self, filt: dict):
+        for i, d in enumerate(self.docs):
+            if _matches(d, filt):
+                return copy.deepcopy(self.docs.pop(i))
         return None
+
+    async def delete_many(self, filt: dict):
+        self.docs = [d for d in self.docs if not _matches(d, filt)]
+
+    async def count_documents(self, filt: dict):
+        return sum(1 for d in self.docs if _matches(d, filt))
+
+    def aggregate(self, pipeline: list[dict]):
+        rows = list(self.docs)
+        for stage in pipeline:
+            if "$match" in stage:
+                rows = [d for d in rows if _matches(d, stage["$match"])]
+            elif "$group" in stage:
+                id_spec = stage["$group"]["_id"]
+                groups: dict = {}
+                for r in rows:
+                    if isinstance(id_spec, str) and id_spec.startswith("$"):
+                        key = r.get(id_spec[1:])
+                    else:
+                        key = tuple((k, r.get(v[1:])) for k, v in id_spec.items())
+                    groups[key] = groups.get(key, 0) + 1
+                new_rows = []
+                for key, total in groups.items():
+                    if isinstance(id_spec, dict):
+                        key_val = dict(key)
+                    else:
+                        key_val = key
+                    new_rows.append({"_id": key_val, "total": total})
+                rows = new_rows
+            elif "$sort" in stage:
+                for k, direction in reversed(list(stage["$sort"].items())):
+                    rows.sort(key=lambda x: x.get(k, 0), reverse=(direction == -1))
+            elif "$limit" in stage:
+                rows = rows[: stage["$limit"]]
+        return FakeAggCursor(rows)
+
+
+class FakeMongoDB:
+    def __init__(self):
+        self.platform_users = FakeCollection("platform_users")
+        self.resources = FakeCollection("resources")
+        self.resource_requests = FakeCollection("resource_requests")
+        self.conversations = FakeCollection("conversations")
+        self.processed_messages = FakeCollection("processed_messages")
+        self.admin_users = FakeCollection("admin_users")
+        self.audit_logs = FakeCollection("audit_logs")
+        self.resource_categories = FakeCollection("resource_categories")
+        self.counters = FakeCollection("counters")
+
+    async def command(self, name: str):
+        return {"ok": 1}
 
 
 @pytest.fixture
@@ -343,18 +196,18 @@ def fake_env(tmp_path, monkeypatch):
     from app.database import db
     from app.services import chatbot
 
-    fake_pool = FakePool()
+    fake_db = FakeMongoDB()
     storage = tmp_path / "storage"
     storage.mkdir(parents=True, exist_ok=True)
     (storage / "resources").mkdir(parents=True, exist_ok=True)
 
-    monkeypatch.setattr(db, "pool", fake_pool)
-    monkeypatch.setattr(db, "get_pool", lambda: fake_pool)
-    monkeypatch.setattr(chatbot, "get_pool", lambda: fake_pool)
-    monkeypatch.setattr(main, "get_pool", lambda: fake_pool)
+    monkeypatch.setattr(db, "database", fake_db)
+    monkeypatch.setattr(db, "get_db", lambda: fake_db)
+    monkeypatch.setattr(chatbot, "get_db", lambda: fake_db)
+    monkeypatch.setattr(main, "get_db", lambda: fake_db)
 
     async def _noop_connect():
-        db.pool = fake_pool
+        db.database = fake_db
 
     async def _noop_close():
         pass
@@ -371,4 +224,4 @@ def fake_env(tmp_path, monkeypatch):
     monkeypatch.setattr(chatbot, "STORAGE_DIR", storage)
 
     main.rate_limiter.reset()
-    return fake_pool, storage
+    return fake_db, storage

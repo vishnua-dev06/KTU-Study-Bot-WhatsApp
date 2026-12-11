@@ -34,7 +34,7 @@ def test_upload_authorization_before_disk_write(fake_env):
 
 
 def test_admin_upload_delivery_and_delete(fake_env):
-    pool, storage = fake_env
+    fake_db, storage = fake_env
     admin_jid = "919999999999@s.whatsapp.net"
     student_jid = "918888888888@s.whatsapp.net"
 
@@ -75,9 +75,9 @@ def test_admin_upload_delivery_and_delete(fake_env):
         )
         assert ok.status_code == 200
         assert "Saved *analog_notes.docx*" in ok.json()["messages"][0]["text"]
-        assert len(pool.db.resources) == 1
+        assert len(fake_db.resources.docs) == 1
         assert (
-            pool.db.resources[0]["mime_type"]
+            fake_db.resources.docs[0]["mime_type"]
             == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         )
 
@@ -115,7 +115,7 @@ def test_admin_upload_delivery_and_delete(fake_env):
             },
         )
         assert "Deleted 1 resource record(s) (1 file(s) removed from disk)" in d.json()["messages"][0]["text"]
-        assert len(pool.db.resources) == 0
+        assert len(fake_db.resources.docs) == 0
         assert list((storage / "resources").iterdir()) == []
 
 

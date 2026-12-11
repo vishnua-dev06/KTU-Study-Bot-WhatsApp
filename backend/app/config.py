@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 load_dotenv(ROOT / ".env")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "")
+MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME", "ktu_study_bot")
 INTERNAL_API_TOKEN = os.getenv("INTERNAL_API_TOKEN", "")
 ADMINS = {
     "".join(ch for ch in x.strip() if ch.isdigit())
