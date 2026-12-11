@@ -1,0 +1,107 @@
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import qrcode from 'qrcode-terminal';
+import pino from 'pino';
+import { registerMessageHandler } from './messageHandler.js';
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+const AUTH_DIR = process.env.AUTH_DIR || './auth_info_baileys';
+
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let stopping = false;
+let currentSocket = null;
+let connectionState = 'disconnected';
+
+export function getConnectionStatus() {
+  return { state: connectionState, reconnectAttempt, stopping };
+}
+
+export function computeBackoffMs(attempt) {
+  const base = Math.min(30000, 2000 * Math.pow(2, attempt));
+  const jitter = Math.floor(Math.random() * 1000);
+  return base + jitter;
+}
+
+export async function startWhatsApp() {
+  if (stopping) return null;
+  if (currentSocket) {
+    try {
+      currentSocket.ev.removeAllListeners();
+      currentSocket.end(undefined);
+    } catch {
+      // Ignore cleanup errors on stale socket
+    }
+    currentSocket = null;
+  }
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  connectionState = 'connecting';
+  const sock = makeWASocket({
+    auth: state,
+    logger,
+    printQRInTerminal: false,
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    browser: ['KTU Study Bot', 'Chrome', '1.0.0'],
+  });
+  currentSocket = sock;
+
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
+    if (qr) {
+      connectionState = 'qr_pending';
+      console.log('\nScan this QR from WhatsApp -> Linked Devices -> Link a Device');
+      qrcode.generate(qr, { small: true });
+    }
+    if (connection === 'open') {
+      connectionState = 'open';
+      reconnectAttempt = 0;
+      logger.info('WhatsApp linked and connected');
+    }
+    if (connection === 'close') {
+      connectionState = 'closed';
+      const code = lastDisconnect?.error?.output?.statusCode;
+      logger.warn({ statusCode: code || 'unknown' }, 'WhatsApp connection closed');
+      if (code === DisconnectReason.loggedOut) {
+        logger.error(
+          { authDir: AUTH_DIR },
+          'Session logged out. Remove auth directory and pair again.'
+        );
+        return;
+      }
+      if (!stopping && !reconnectTimer) {
+        const delay = computeBackoffMs(reconnectAttempt);
+        reconnectAttempt += 1;
+        logger.info({ delayMs: delay, attempt: reconnectAttempt }, 'Scheduling WhatsApp reconnect');
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          startWhatsApp().catch((err) => logger.error({ err }, 'Reconnect failed'));
+        }, delay);
+      }
+    }
+  });
+
+  registerMessageHandler(sock, logger);
+  return sock;
+}
+
+export async function stopWhatsApp() {
+  stopping = true;
+  connectionState = 'stopping';
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (currentSocket) {
+    try {
+      currentSocket.ev.removeAllListeners();
+      currentSocket.end(undefined);
+    } catch {
+      // Ignore shutdown errors
+    }
+    currentSocket = null;
+  }
+}

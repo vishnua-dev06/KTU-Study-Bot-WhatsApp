@@ -1,0 +1,55 @@
+databases:
+  - name: ktu-study-bot-db
+    plan: free
+    databaseName: ktu_study_bot
+    user: ktu
+
+services:
+  - type: web
+    name: ktu-study-bot-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.api.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ktu-study-bot-db
+          property: connectionString
+      - key: INTERNAL_API_TOKEN
+        sync: false
+      - key: WHATSAPP_ADMINS
+        sync: false
+      - key: STORAGE_DIR
+        value: ./storage
+      - key: MAX_UPLOAD_MB
+        value: "30"
+      - key: SESSION_TTL_HOURS
+        value: "24"
+      - key: LOG_LEVEL
+        value: INFO
+
+  - type: web
+    name: ktu-study-bot-gateway
+    runtime: node
+    plan: free
+    rootDir: whatsapp-gateway
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: BACKEND_URL
+        sync: false
+      - key: INTERNAL_API_TOKEN
+        sync: false
+      - key: AUTH_DIR
+        value: ./auth_info_baileys
+      - key: BACKEND_TIMEOUT_MS
+        value: "65000"
+      - key: LOG_LEVEL
+        value: info

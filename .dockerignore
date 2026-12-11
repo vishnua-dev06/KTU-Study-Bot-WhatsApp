@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+whatsapp-gateway/node_modules/
+whatsapp-gateway/auth_info_baileys/
+storage/resources/
+.env
+whatsapp-gateway/.env
+*.log
