@@ -114,7 +114,7 @@ def test_admin_upload_delivery_and_delete(fake_env):
                 "text": "!delete notes 2024 ece sem3 pcect303",
             },
         )
-        assert "Deleted 1 resource record(s) (1 file(s) removed from disk)" in d.json()["messages"][0]["text"]
+        assert "Deleted 1 resource record(s) (1 file(s) removed from storage)" in d.json()["messages"][0]["text"]
         assert len(fake_db.resources.docs) == 0
         assert list((storage / "resources").iterdir()) == []
 
@@ -143,3 +143,273 @@ def test_admin_broadcast_requires_confirmation_and_rate_limit(fake_env):
         )
         assert "Broadcast queued for 1 user(s)" in b2.json()["messages"][0]["text"]
         assert b2.json()["notifications"][0]["jid"] == student_jid
+
+
+def test_gridfs_upload_stream_download_duplicate_and_delete(fake_env, monkeypatch):
+    from app.api import main
+
+    fake_db, storage = fake_env
+    monkeypatch.setattr(main, "STORAGE_BACKEND", "gridfs")
+    admin_jid = "919999999999@s.whatsapp.net"
+    student_jid = "916666666666@s.whatsapp.net"
+    pdf_bytes = b"%PDF-1.4\n" + (b"X" * 150000)
+
+    with TestClient(app) as client:
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={
+                "platform_user_id": admin_jid,
+                "text": "!upload notes 2024 ece sem3 pcect302",
+            },
+        )
+        up = client.post(
+            "/internal/upload",
+            headers=AUTH,
+            data={"platform_user_id": admin_jid},
+            files={"file": ("solid_state.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert up.status_code == 200
+        assert "Saved *solid_state.pdf*" in up.json()["messages"][0]["text"]
+        assert len(fake_db.resources.docs) == 1
+        assert fake_db.resources.docs[0]["gridfs_file_id"] is not None
+        assert fake_db.resources.docs[0]["storage_path"] is None
+        assert len(fake_db.gridfs.files) == 1
+        assert list((storage / "resources").iterdir()) == []
+
+        # Duplicate upload in GridFS cleans up orphan GridFS object
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={
+                "platform_user_id": admin_jid,
+                "text": "!upload notes 2024 ece sem3 pcect302",
+            },
+        )
+        dup = client.post(
+            "/internal/upload",
+            headers=AUTH,
+            data={"platform_user_id": admin_jid},
+            files={"file": ("solid_state.pdf", pdf_bytes, "application/pdf")},
+        )
+        assert dup.status_code == 200
+        assert "already uploaded" in dup.json()["messages"][0]["text"]
+        assert len(fake_db.gridfs.files) == 1
+
+        # Student retrieval & chunked streaming download
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_jid, "text": "notes pcect302"},
+        )
+        delivered = client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_jid, "text": "1"},
+        ).json()
+        doc_msg = delivered["messages"][1]
+        assert doc_msg["type"] == "document"
+        assert doc_msg["mime_type"] == "application/pdf"
+
+        dl = client.get(f"/internal/files/{doc_msg['resource_id']}", headers=AUTH)
+        assert dl.status_code == 200
+        assert dl.content == pdf_bytes
+
+        # Admin !delete removes GridFS file and DB record
+        d = client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={
+                "platform_user_id": admin_jid,
+                "text": "!delete notes 2024 ece sem3 pcect302",
+            },
+        )
+        assert "Deleted 1 resource record(s) (1 file(s) removed from storage)" in d.json()["messages"][0]["text"]
+        assert len(fake_db.resources.docs) == 0
+        assert len(fake_db.gridfs.files) == 0
+
+        # Deleted file returns 404
+        missing = client.get("/internal/files/1", headers=AUTH)
+        assert missing.status_code == 404
+
+
+def test_auth_state_endpoints_validation_and_sync(fake_env):
+    import base64
+
+    creds_b64 = base64.b64encode(b'{"noiseKey":{"public":"abc"}}').decode()
+    key1_b64 = base64.b64encode(b'{"key":"v1"}').decode()
+    key2_b64 = base64.b64encode(b'{"key":"v2"}').decode()
+
+    with TestClient(app) as client:
+        assert client.get("/internal/auth-state").status_code == 401
+        assert (
+            client.put("/internal/auth-state", json={"files": []}).status_code == 401
+        )
+
+        # Reject empty, missing creds.json, path traversal, and invalid JSON
+        assert (
+            client.put(
+                "/internal/auth-state", headers=AUTH, json={"files": []}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                "/internal/auth-state",
+                headers=AUTH,
+                json={"files": [{"filename": "pre-key-1.json", "content_b64": key1_b64}]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.put(
+                "/internal/auth-state",
+                headers=AUTH,
+                json={
+                    "files": [
+                        {"filename": "../creds.json", "content_b64": creds_b64},
+                    ]
+                },
+            ).status_code
+            == 400
+        )
+        bad_json_b64 = base64.b64encode(b"not-json").decode()
+        assert (
+            client.put(
+                "/internal/auth-state",
+                headers=AUTH,
+                json={
+                    "files": [
+                        {"filename": "creds.json", "content_b64": bad_json_b64},
+                    ]
+                },
+            ).status_code
+            == 400
+        )
+
+        # Valid PUT & GET
+        put1 = client.put(
+            "/internal/auth-state",
+            headers=AUTH,
+            json={
+                "files": [
+                    {"filename": "creds.json", "content_b64": creds_b64},
+                    {"filename": "pre-key-1.json", "content_b64": key1_b64},
+                ]
+            },
+        )
+        assert put1.status_code == 200
+        assert put1.json()["count"] == 2
+
+        get1 = client.get("/internal/auth-state", headers=AUTH)
+        assert get1.status_code == 200
+        names1 = {f["filename"] for f in get1.json()["files"]}
+        assert names1 == {"creds.json", "pre-key-1.json"}
+
+        # Deleted file synchronization: pre-key-1.json removed, pre-key-2.json added
+        put2 = client.put(
+            "/internal/auth-state",
+            headers=AUTH,
+            json={
+                "files": [
+                    {"filename": "creds.json", "content_b64": creds_b64},
+                    {"filename": "pre-key-2.json", "content_b64": key2_b64},
+                ]
+            },
+        )
+        assert put2.status_code == 200
+        get2 = client.get("/internal/auth-state", headers=AUTH)
+        names2 = {f["filename"] for f in get2.json()["files"]}
+        assert names2 == {"creds.json", "pre-key-2.json"}
+
+
+def test_waiting_students_notified_on_document_and_video_upload(fake_env):
+    fake_db, _ = fake_env
+    admin_jid = "919999999999@s.whatsapp.net"
+    student_a = "918888888801@s.whatsapp.net"
+    student_b = "918888888802@s.whatsapp.net"
+    student_c = "918888888803@s.whatsapp.net"
+
+    with TestClient(app) as client:
+        # Student A requests notes twice (duplicate request -> 1 notification)
+        for _ in range(2):
+            client.post(
+                "/internal/message",
+                headers=AUTH,
+                json={"platform_user_id": student_a, "text": "notes pcect303"},
+            )
+            client.post(
+                "/internal/message",
+                headers=AUTH,
+                json={"platform_user_id": student_a, "text": "1"},
+            )
+
+        # Student B requests notes once
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_b, "text": "notes pcect303"},
+        )
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_b, "text": "1"},
+        )
+
+        # Student C requests video for the same subject (must NOT be notified on notes upload)
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_c, "text": "video pcect303"},
+        )
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_c, "text": "1"},
+        )
+
+        # Admin uploads notes PDF
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={
+                "platform_user_id": admin_jid,
+                "text": "!upload notes 2024 ece sem3 pcect303",
+            },
+        )
+        up = client.post(
+            "/internal/upload",
+            headers=AUTH,
+            data={"platform_user_id": admin_jid},
+            files={"file": ("ch1.pdf", b"%PDF-1.4 notes", "application/pdf")},
+        ).json()
+
+        assert "Saved *ch1.pdf*" in up["messages"][0]["text"]
+        notes_notifs = up["notifications"]
+        assert {n["jid"] for n in notes_notifs} == {student_a, student_b}
+        assert all(n["category"] == "notes" and n["subject"] == "pcect303" for n in notes_notifs)
+        assert all(n["resource_title"] == "ch1.pdf" and n["resource_id"] == 1 for n in notes_notifs)
+
+        # Video request for student_c is still open; notes requests are fulfilled
+        open_reqs = [r for r in fake_db.resource_requests.docs if r["status"] == "open"]
+        assert len(open_reqs) == 1
+        assert open_reqs[0]["platform_user_id"] == student_c
+
+        # Admin uploads video URL -> student_c is notified
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={
+                "platform_user_id": admin_jid,
+                "text": "!upload video 2024 ece sem3 pcect303",
+            },
+        )
+        vid = client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": admin_jid, "text": "https://youtu.be/demo123"},
+        ).json()
+        assert "Video link saved" in vid["messages"][0]["text"]
+        assert len(vid["notifications"]) == 1
+        assert vid["notifications"][0]["jid"] == student_c
+        assert vid["notifications"][0]["category"] == "video"

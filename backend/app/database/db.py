@@ -1,6 +1,7 @@
 import logging
 from urllib.parse import urlparse
 
+from gridfs.asynchronous import AsyncGridFSBucket
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
 
 from app.config import ADMINS, DATABASE_URL, MONGODB_DB_NAME
@@ -62,6 +63,7 @@ async def ensure_indexes_and_seed(db) -> None:
     await db.processed_messages.create_index([("created_at", ASCENDING)])
     await db.admin_users.create_index([("phone_number", ASCENDING)], unique=True)
     await db.audit_logs.create_index([("created_at", DESCENDING)])
+    await db.whatsapp_auth.create_index([("filename", ASCENDING)], unique=True)
 
     for code, display_name in (
         ("notes", "Notes"),
@@ -124,3 +126,7 @@ def get_db():
     if database is None:
         raise RuntimeError("Database is not initialized")
     return database
+
+
+def get_gridfs_bucket(db=None) -> AsyncGridFSBucket:
+    return AsyncGridFSBucket(db or get_db())

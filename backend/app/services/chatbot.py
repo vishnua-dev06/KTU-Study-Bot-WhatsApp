@@ -4,6 +4,8 @@ import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from bson import ObjectId
+from gridfs.errors import NoFile
 from pymongo.errors import DuplicateKeyError
 
 from app.config import ADMINS, SESSION_TTL_HOURS, STORAGE_DIR
@@ -15,7 +17,7 @@ from app.core.catalog import (
     search_subject,
     subject_rows,
 )
-from app.database.db import get_db, next_sequence
+from app.database.db import get_db, get_gridfs_bucket, next_sequence
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +133,9 @@ def resolve_mime_type(file_name: str | None, stored_mime: str | None = None) -> 
     return "application/pdf"
 
 
+MAX_POLL_OPTIONS = 12
+
+
 def reply(*texts: str, notifications: list[dict] | None = None) -> dict:
     payload: dict = {
         "messages": [{"type": "text", "text": t} for t in texts if t]
@@ -138,6 +143,66 @@ def reply(*texts: str, notifications: list[dict] | None = None) -> dict:
     if notifications:
         payload["notifications"] = notifications
     return payload
+
+
+def poll_reply(
+    title: str,
+    options: list[dict],
+    fallback_text: str,
+    notifications: list[dict] | None = None,
+) -> dict:
+    """Build single-select poll message(s), chunked at 12 options max."""
+    if not options:
+        return reply(fallback_text, notifications=notifications)
+
+    chunks = [
+        options[i : i + MAX_POLL_OPTIONS]
+        for i in range(0, len(options), MAX_POLL_OPTIONS)
+    ]
+    total = len(chunks)
+    messages: list[dict] = []
+    for idx, chunk in enumerate(chunks, 1):
+        chunk_title = f"{title} (Part {idx}/{total})" if total > 1 else title
+        messages.append(
+            {
+                "type": "poll",
+                "title": chunk_title,
+                "options": chunk,
+                "fallback_text": fallback_text if idx == 1 else "",
+            }
+        )
+    payload: dict = {"messages": messages}
+    if notifications:
+        payload["notifications"] = notifications
+    return payload
+
+
+def _welcome_response() -> dict:
+    return poll_reply(
+        "🎓 KTU Study Bot — Main Menu",
+        [
+            {"label": "1️⃣ Get Notes / PYQs", "value": "1"},
+            {"label": "2️⃣ Search Subject", "value": "2"},
+            {"label": "3️⃣ Request a Resource", "value": "3"},
+            {"label": "4️⃣ Trending Requests", "value": "4"},
+            {"label": "5️⃣ Help", "value": "5"},
+        ],
+        WELCOME,
+    )
+
+
+def _scheme_response(prefix_title: str | None = None) -> dict:
+    title = f"{prefix_title} — Select KTU Scheme" if prefix_title else "📘 Select KTU Scheme"
+    return poll_reply(
+        title,
+        [
+            {"label": "1️⃣ 2024 Scheme", "value": "1"},
+            {"label": "2️⃣ 2019 Scheme", "value": "2"},
+            {"label": "⬅️ Back", "value": "back"},
+        ],
+        (f"{prefix_title}\n\n" if prefix_title else "")
+        + "📘 *Select KTU Scheme*\n1️⃣ 2024 Scheme\n2️⃣ 2019 Scheme\n\nReply 1 or 2.",
+    )
 
 
 async def is_duplicate_message(message_id: str | None, jid: str) -> bool:
@@ -255,6 +320,70 @@ async def resource_rows(
     return await cursor.to_list(length=100)
 
 
+async def _fulfill_and_build_notifications(
+    db, state: dict, res_id: int, resource_title: str, uploader_jid: str
+) -> list[dict]:
+    """Find distinct waiting students for matching open requests, mark fulfilled, and build notifications."""
+    req_filter = {
+        "category": state["category"],
+        "year": state["year"],
+        "branch": state["branch"],
+        "semester": state["semester"],
+        "subject": state["subject"],
+        "status": "open",
+    }
+    open_reqs = await db.resource_requests.find(req_filter).to_list(length=1000)
+    if not open_reqs:
+        return []
+
+    distinct_uids: list[str] = []
+    seen_uids: set[str] = set()
+    for req in open_reqs:
+        uid = req.get("platform_user_id")
+        if not uid or uid == uploader_jid or uid in seen_uids:
+            continue
+        seen_uids.add(uid)
+        distinct_uids.append(uid)
+
+    await db.resource_requests.update_many(
+        req_filter,
+        {
+            "$set": {
+                "status": "fulfilled",
+                "fulfilled_resource_id": res_id,
+                "fulfilled_at": datetime.now(timezone.utc),
+            }
+        },
+    )
+
+    notifications: list[dict] = []
+    cat_upper = state["category"].upper()
+    subj_upper = state["subject"].upper()
+    for uid in distinct_uids:
+        user_doc = await db.platform_users.find_one({"platform_user_id": uid})
+        if not user_doc:
+            continue
+        target_jid = user_doc.get("platform_user_id", "")
+        if not target_jid or "@" not in target_jid:
+            continue
+        notifications.append(
+            {
+                "notification_id": f"fulfill:{res_id}:{target_jid}",
+                "jid": target_jid,
+                "resource_id": res_id,
+                "resource_title": resource_title,
+                "subject": state["subject"],
+                "category": state["category"],
+                "text": (
+                    f"🎉 Good news! A new *{cat_upper}* resource for *{subj_upper}* "
+                    f"({resource_title}) is now available.\n"
+                    f"Send `{state['category']} {state['subject']}` to get it!"
+                ),
+            }
+        )
+    return notifications
+
+
 async def _admin_jids() -> list[str]:
     phones = set(ADMINS)
     db = get_db()
@@ -323,6 +452,19 @@ async def deliver_resources(jid: str, state: dict, category: str) -> dict:
     for r in rows:
         if category == "video" and r.get("video_url"):
             messages.append({"type": "text", "text": "🎥 " + r["video_url"]})
+            delivered_count += 1
+        elif r.get("gridfs_file_id"):
+            file_name = r.get("file_name") or "KTU-resource.pdf"
+            mime_type = resolve_mime_type(file_name, r.get("mime_type"))
+            messages.append(
+                {
+                    "type": "document",
+                    "resource_id": r["id"],
+                    "file_name": file_name,
+                    "mime_type": mime_type,
+                    "caption": state["subject"].upper(),
+                }
+            )
             delivered_count += 1
         elif r.get("storage_path"):
             path = Path(r["storage_path"]).resolve()
@@ -398,9 +540,8 @@ async def _handle_search_flow(
             "from_search": True,
         }
         await set_state(jid, state)
-        return reply(
-            f"📚 *{code.upper()}* — {title} ({branch.upper()}, {sem.upper()})\n\n"
-            "📘 *Select KTU Scheme*\n1️⃣ 2024 Scheme\n2️⃣ 2019 Scheme\n\nReply 1 or 2."
+        return _scheme_response(
+            f"📚 {code.upper()} — {title} ({branch.upper()}, {sem.upper()})"
         )
 
     serialized = [
@@ -414,7 +555,19 @@ async def _handle_search_flow(
             "pending_category": pending_category,
         },
     )
-    return reply(_format_search_results(found))
+    options = [
+        {
+            "label": f"{i}. {c.upper()} — {t} ({b.upper()}, {s.upper()})"[:100],
+            "value": str(i),
+        }
+        for i, (b, s, c, t) in enumerate(found, 1)
+    ]
+    options.append({"label": "🏠 Main Menu", "value": "menu"})
+    return poll_reply(
+        "🔎 Search Results — Select Subject",
+        options,
+        _format_search_results(found),
+    )
 
 
 def _unlink_storage_path(storage_path: str | None) -> bool:
@@ -429,6 +582,23 @@ def _unlink_storage_path(storage_path: str | None) -> bool:
     except Exception as exc:
         logger.warning("Failed to unlink %s: %s", storage_path, exc)
     return False
+
+
+async def _delete_stored_payload(row: dict) -> bool:
+    """Remove either GridFS object or local file for a resource document."""
+    removed = False
+    if row.get("gridfs_file_id"):
+        try:
+            bucket = get_gridfs_bucket()
+            await bucket.delete(ObjectId(row["gridfs_file_id"]))
+            removed = True
+        except NoFile:
+            logger.info("GridFS file %s already missing", row.get("gridfs_file_id"))
+        except Exception as exc:
+            logger.warning("Failed to delete GridFS file %s: %s", row.get("gridfs_file_id"), exc)
+    if _unlink_storage_path(row.get("storage_path")):
+        removed = True
+    return removed
 
 
 async def _handle_admin_command(
@@ -539,15 +709,15 @@ async def _handle_admin_command(
             row = await db.resources.find_one_and_delete({"id": res_id})
             if not row:
                 return reply(f"⚠️ No resource found with ID #{res_id}.")
-            removed_file = _unlink_storage_path(row.get("storage_path"))
+            removed_file = await _delete_stored_payload(row)
             await log_audit(
                 actor_phone,
                 "delete_resource_by_id",
                 "resource",
                 str(res_id),
-                {"file_unlinked": removed_file},
+                {"file_removed": removed_file},
             )
-            return reply(f"🗑 Deleted resource #{res_id} (disk file removed: {removed_file}).")
+            return reply(f"🗑 Deleted resource #{res_id} (stored file removed: {removed_file}).")
 
         if len(parts) != 6:
             return reply(
@@ -564,16 +734,19 @@ async def _handle_admin_command(
         rows = await db.resources.find(filt).to_list(length=500)
         if rows:
             await db.resources.delete_many(filt)
-        unlinked = sum(1 for r in rows if _unlink_storage_path(r.get("storage_path")))
+        unlinked = 0
+        for r in rows:
+            if await _delete_stored_payload(r):
+                unlinked += 1
         await log_audit(
             actor_phone,
             "delete_resources",
             "resource",
             subject.lower(),
-            {"deleted_rows": len(rows), "files_unlinked": unlinked},
+            {"deleted_rows": len(rows), "files_removed": unlinked},
         )
         return reply(
-            f"🗑 Deleted {len(rows)} resource record(s) ({unlinked} file(s) removed from disk)."
+            f"🗑 Deleted {len(rows)} resource record(s) ({unlinked} file(s) removed from storage)."
         )
 
     if low.startswith("!broadcast "):
@@ -648,7 +821,7 @@ async def process_message(
 
     if low in {"hi", "hello", "hey", "start", "/start", "menu", "home"}:
         await set_state(jid, {"step": "home"})
-        return reply(WELCOME)
+        return _welcome_response()
 
     if low in {"help", "/help"}:
         return reply(HELP)
@@ -667,7 +840,7 @@ async def process_message(
             return reply("Operation cancelled.\n\n" + WELCOME)
         if state.get("from_search") and step == "scheme":
             await set_state(jid, {"step": "home"})
-            return reply(WELCOME)
+            return _welcome_response()
         previous = {
             "scheme": "home",
             "semester": "scheme",
@@ -731,16 +904,8 @@ async def process_message(
                         "created_at": datetime.now(timezone.utc),
                     }
                 )
-                await db.resource_requests.update_many(
-                    {
-                        "category": state["category"],
-                        "year": state["year"],
-                        "branch": state["branch"],
-                        "semester": state["semester"],
-                        "subject": state["subject"],
-                        "status": "open",
-                    },
-                    {"$set": {"status": "fulfilled"}},
+                notifications = await _fulfill_and_build_notifications(
+                    db, state, res_id, "Video link", jid
                 )
             except DuplicateKeyError:
                 await set_state(jid, {"step": "home"})
@@ -750,10 +915,10 @@ async def process_message(
                 "upload_video",
                 "resource",
                 state["subject"],
-                {"url": raw},
+                {"url": raw, "notified_students": len(notifications)},
             )
             await set_state(jid, {"step": "home"})
-            return reply("✅ Video link saved.")
+            return reply("✅ Video link saved.", notifications=notifications or None)
         return reply(
             "Waiting for the PDF/document. Send it as a WhatsApp document, or type `cancel`."
         )
@@ -812,7 +977,7 @@ async def process_message(
             found = search_subject(raw)
             if found:
                 return await _handle_search_flow(jid, raw)
-        return reply(WELCOME)
+        return _welcome_response()
 
     if step == "search_select":
         results = state.get("search_results", [])
@@ -830,10 +995,9 @@ async def process_message(
                     "from_search": True,
                 }
                 await set_state(jid, new_state)
-                return reply(
-                    f"📚 *{picked['code'].upper()}* — {picked['title']} "
-                    f"({picked['branch'].upper()}, {picked['semester'].upper()})\n\n"
-                    "📘 *Select KTU Scheme*\n1️⃣ 2024 Scheme\n2️⃣ 2019 Scheme\n\nReply 1 or 2."
+                return _scheme_response(
+                    f"📚 {picked['code'].upper()} — {picked['title']} "
+                    f"({picked['branch'].upper()}, {picked['semester'].upper()})"
                 )
         return reply(
             f"Please reply with a number from 1 to {len(results)}, or type `menu`."
@@ -912,7 +1076,7 @@ async def process_message(
         await set_state(jid, state)
         return result
 
-    return reply(WELCOME)
+    return _welcome_response()
 
 
 async def _trending_reply() -> dict:
@@ -941,41 +1105,73 @@ async def _trending_reply() -> dict:
 async def prompt_for_state(state: dict) -> dict:
     step = state.get("step")
     if step == "scheme":
-        return reply(
-            "📘 *Select KTU Scheme*\n1️⃣ 2024 Scheme\n2️⃣ 2019 Scheme\n\nReply 1 or 2."
-        )
+        return _scheme_response()
     if step == "semester":
-        return reply(
+        options = [
+            {"label": f"{i}️⃣ Semester {i}", "value": str(i)} for i in range(1, 9)
+        ]
+        options.append({"label": "⬅️ Back", "value": "back"})
+        fallback = (
             f"📖 *Select Semester* — {state['year']} Scheme\n"
             + "\n".join(f"{i}️⃣ Semester {i}" for i in range(1, 9))
         )
+        return poll_reply(
+            f"📖 Select Semester ({state['year']} Scheme)", options, fallback
+        )
     if step == "branch":
-        return reply(
+        options = [
+            {"label": "1. CSE (cse)", "value": "1"},
+            {"label": "2. ECE (ece)", "value": "2"},
+            {"label": "3. EEE (eee)", "value": "3"},
+            {"label": "4. ICE (ice)", "value": "4"},
+            {"label": "5. ME (me)", "value": "5"},
+            {"label": "6. Civil (civil)", "value": "6"},
+            {"label": "⬅️ Back", "value": "back"},
+        ]
+        fallback = (
             "🏫 *Select Branch*\n"
             "1. CSE (`cse`)\n2. ECE (`ece`)\n3. EEE (`eee`)\n"
             "4. ICE (`ice`)\n5. ME (`me`)\n6. Civil (`civil`)\n\n"
             "Reply with a number or branch code."
         )
+        return poll_reply("🏫 Select Branch", options, fallback)
     if step == "subject":
         subjects = subject_rows(state["branch"], state["semester"])
         lines = [
             f"📚 *{state['branch'].upper()} — {state['semester'].upper()} subjects*\n"
         ]
-        lines.extend(
-            f"{i}. {parse_subject(item)[0].upper()} — {parse_subject(item)[1]}"
-            for i, item in enumerate(subjects, 1)
-        )
+        options: list[dict] = []
+        for i, item in enumerate(subjects, 1):
+            code, title = parse_subject(item)
+            lines.append(f"{i}. {code.upper()} — {title}")
+            options.append(
+                {"label": f"{i}. {code.upper()} — {title}"[:100], "value": str(i)}
+            )
+        options.append({"label": "⬅️ Back", "value": "back"})
         lines.append("\nReply with the *number*, subject *code*, or *name*, or `back`.")
-        return reply("\n".join(lines))
+        return poll_reply(
+            f"📚 {state['branch'].upper()} {state['semester'].upper()} — Select Subject",
+            options,
+            "\n".join(lines),
+        )
     if step == "category":
         code = state.get("subject", "").upper()
         title = state.get("subject_title", code)
-        return reply(
+        options = [
+            {"label": "1️⃣ Notes", "value": "1"},
+            {"label": "2️⃣ PYQ", "value": "2"},
+            {"label": "3️⃣ Model Papers", "value": "3"},
+            {"label": "4️⃣ Videos", "value": "4"},
+            {"label": "5️⃣ Request this resource", "value": "5"},
+            {"label": "⬅️ Back", "value": "back"},
+        ]
+        fallback = (
             f"📚 *{code}* — {title}\n\n"
             "Choose resource:\n"
             "1️⃣ Notes\n2️⃣ PYQ\n3️⃣ Model Papers\n4️⃣ Videos\n5️⃣ Request this resource"
         )
-    return reply(WELCOME)
+        return poll_reply(f"📚 {code} — Choose Resource", options, fallback)
+    return _welcome_response()
 
 
 async def verify_upload_pending(jid: str, admin_identity: str | None = None) -> dict:
@@ -991,12 +1187,13 @@ async def verify_upload_pending(jid: str, admin_identity: str | None = None) -> 
 async def save_uploaded_file(
     jid: str,
     filename: str,
-    file_path: str,
+    file_path: str | None,
     mime_type: str,
     file_size: int,
     file_sha256: str,
     state: dict,
     admin_identity: str | None = None,
+    gridfs_file_id: str | None = None,
 ) -> dict:
     actor_phone = normalize_phone(admin_identity or jid)
     db = get_db()
@@ -1010,6 +1207,7 @@ async def save_uploaded_file(
             "semester": state["semester"],
             "subject": state["subject"],
             "storage_path": file_path,
+            "gridfs_file_id": gridfs_file_id,
             "file_name": filename,
             "mime_type": mime_type,
             "file_size": file_size,
@@ -1019,23 +1217,23 @@ async def save_uploaded_file(
             "created_at": datetime.now(timezone.utc),
         }
     )
-    await db.resource_requests.update_many(
-        {
-            "category": state["category"],
-            "year": state["year"],
-            "branch": state["branch"],
-            "semester": state["semester"],
-            "subject": state["subject"],
-            "status": "open",
-        },
-        {"$set": {"status": "fulfilled"}},
+    notifications = await _fulfill_and_build_notifications(
+        db, state, res_id, filename, jid
     )
     await log_audit(
         actor_phone,
         "upload_file",
         "resource",
         state["subject"],
-        {"file_name": filename, "category": state["category"], "size": file_size},
+        {
+            "file_name": filename,
+            "category": state["category"],
+            "size": file_size,
+            "notified_students": len(notifications),
+        },
     )
     await set_state(jid, {"step": "home"})
-    return reply(f"✅ Saved *{filename}* for {state['subject'].upper()}.")
+    return reply(
+        f"✅ Saved *{filename}* for {state['subject'].upper()}.",
+        notifications=notifications or None,
+    )

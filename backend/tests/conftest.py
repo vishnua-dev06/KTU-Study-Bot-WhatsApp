@@ -3,6 +3,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from bson import ObjectId
+from gridfs.errors import NoFile
 from pymongo.errors import DuplicateKeyError
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +20,8 @@ def _matches(doc: dict, filt: dict) -> bool:
         val = doc.get(k)
         if isinstance(v, dict):
             if "$ne" in v and val == v["$ne"]:
+                return False
+            if "$nin" in v and val in v["$nin"]:
                 return False
         elif val != v:
             return False
@@ -173,6 +177,49 @@ class FakeCollection:
         return FakeAggCursor(rows)
 
 
+class FakeGridOut:
+    def __init__(self, filename: str, data: bytes):
+        self.filename = filename
+        self._data = data
+        self._pos = 0
+
+    async def read(self, size: int = -1) -> bytes:
+        if self._pos >= len(self._data):
+            return b""
+        if size is None or size < 0:
+            chunk = self._data[self._pos :]
+            self._pos = len(self._data)
+            return chunk
+        chunk = self._data[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+
+class FakeGridFSBucket:
+    def __init__(self):
+        self.files: dict[ObjectId, dict] = {}
+
+    async def upload_from_stream(self, filename: str, source: bytes, metadata=None) -> ObjectId:
+        oid = ObjectId()
+        self.files[oid] = {
+            "filename": filename,
+            "data": bytes(source),
+            "metadata": metadata or {},
+        }
+        return oid
+
+    async def open_download_stream(self, file_id: ObjectId) -> FakeGridOut:
+        entry = self.files.get(file_id)
+        if not entry:
+            raise NoFile(f"No GridFS file {file_id}")
+        return FakeGridOut(entry["filename"], entry["data"])
+
+    async def delete(self, file_id: ObjectId) -> None:
+        if file_id not in self.files:
+            raise NoFile(f"No GridFS file {file_id}")
+        del self.files[file_id]
+
+
 class FakeMongoDB:
     def __init__(self):
         self.platform_users = FakeCollection("platform_users")
@@ -182,8 +229,10 @@ class FakeMongoDB:
         self.processed_messages = FakeCollection("processed_messages")
         self.admin_users = FakeCollection("admin_users")
         self.audit_logs = FakeCollection("audit_logs")
+        self.whatsapp_auth = FakeCollection("whatsapp_auth")
         self.resource_categories = FakeCollection("resource_categories")
         self.counters = FakeCollection("counters")
+        self.gridfs = FakeGridFSBucket()
 
     async def command(self, name: str):
         return {"ok": 1}
@@ -203,8 +252,11 @@ def fake_env(tmp_path, monkeypatch):
 
     monkeypatch.setattr(db, "database", fake_db)
     monkeypatch.setattr(db, "get_db", lambda: fake_db)
+    monkeypatch.setattr(db, "get_gridfs_bucket", lambda _db=None: fake_db.gridfs)
     monkeypatch.setattr(chatbot, "get_db", lambda: fake_db)
+    monkeypatch.setattr(chatbot, "get_gridfs_bucket", lambda _db=None: fake_db.gridfs)
     monkeypatch.setattr(main, "get_db", lambda: fake_db)
+    monkeypatch.setattr(main, "get_gridfs_bucket", lambda _db=None: fake_db.gridfs)
 
     async def _noop_connect():
         db.database = fake_db

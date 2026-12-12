@@ -17,6 +17,9 @@ ADMINS = {
     for x in os.getenv("WHATSAPP_ADMINS", "").split(",")
     if x.strip()
 } - {""}
+STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()
+if STORAGE_BACKEND not in {"local", "gridfs"}:
+    STORAGE_BACKEND = "local"
 STORAGE_DIR = Path(os.getenv("STORAGE_DIR", str(ROOT / "storage"))).resolve()
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "30"))
 SESSION_TTL_HOURS = int(os.getenv("SESSION_TTL_HOURS", "24"))

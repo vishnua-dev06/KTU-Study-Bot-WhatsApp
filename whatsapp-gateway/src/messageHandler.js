@@ -1,4 +1,9 @@
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import {
+  decryptPollVote,
+  downloadMediaMessage,
+  getAggregateVotesInPollMessage,
+  jidNormalizedUser,
+} from '@whiskeysockets/baileys';
 import { readFile } from 'node:fs/promises';
 import {
   fetchResourceFile,
@@ -7,10 +12,45 @@ import {
 } from './backendClient.js';
 
 const MAX_SEEN = 5000;
+const MAX_POLLS = 2000;
+const MAX_NOTIFICATIONS = 2000;
+const POLL_TTL_MS = 24 * 60 * 60 * 1000;
 const seen = new Map();
+const sentPolls = new Map();
+const sentNotifications = new Map();
 const rateBuckets = new Map();
 const RATE_MAX = Number(process.env.GATEWAY_RATE_LIMIT_MAX || 25);
 const RATE_WINDOW_MS = Number(process.env.GATEWAY_RATE_LIMIT_WINDOW_MS || 60000);
+
+export function recordSentPoll(pollId, { message, jid, options }) {
+  if (!pollId || !message || !Array.isArray(options)) return;
+  if (sentPolls.size >= MAX_POLLS && !sentPolls.has(pollId)) {
+    const oldestKey = sentPolls.keys().next().value;
+    if (oldestKey !== undefined) sentPolls.delete(oldestKey);
+  }
+  sentPolls.set(pollId, {
+    message,
+    jid,
+    labels: options.map((o) => o.label),
+    optionMap: new Map(options.map((o) => [o.label, o.value])),
+    createdAt: Date.now(),
+  });
+}
+
+export function getSentPoll(pollId, now = Date.now()) {
+  if (!pollId) return null;
+  const entry = sentPolls.get(pollId);
+  if (!entry) return null;
+  if (now - entry.createdAt > POLL_TTL_MS) {
+    sentPolls.delete(pollId);
+    return null;
+  }
+  return entry;
+}
+
+export function getPollMessage(pollId) {
+  return getSentPoll(pollId)?.message;
+}
 
 export function isDuplicateLocal(id) {
   if (!id) return false;
@@ -72,7 +112,61 @@ export function extractMessageDetails(msg) {
     text,
     hasDocument: Boolean(content.documentMessage),
     documentMessage: content.documentMessage || null,
+    hasPollUpdate: Boolean(content.pollUpdateMessage),
+    pollUpdateMessage: content.pollUpdateMessage || null,
   };
+}
+
+export function resolvePollVoteValue(msg, sock, logger, deps = {}) {
+  const pollUpdate = msg?.message?.pollUpdateMessage;
+  if (!pollUpdate?.pollCreationMessageKey || !pollUpdate?.vote) return null;
+
+  const creationMsgKey = pollUpdate.pollCreationMessageKey;
+  const pollEntry = getSentPoll(creationMsgKey.id);
+  if (!pollEntry) {
+    logger?.warn({ pollId: creationMsgKey.id }, 'Unknown or expired poll vote ignored');
+    return null;
+  }
+
+  const pollEncKey = pollEntry.message?.messageContextInfo?.messageSecret;
+  if (!pollEncKey) {
+    logger?.warn({ pollId: creationMsgKey.id }, 'Missing pollEncKey for poll vote');
+    return null;
+  }
+
+  const normalizeJid = deps.jidNormalizedUser || jidNormalizedUser;
+  const decryptVote = deps.decryptPollVote || decryptPollVote;
+  const aggregateVotes = deps.getAggregateVotesInPollMessage || getAggregateVotesInPollMessage;
+
+  const pollCreatorJid = normalizeJid(sock?.user?.id || '');
+  const voterJid = normalizeJid(msg.key.participant || msg.key.remoteJid || '');
+
+  try {
+    const voteMsg = decryptVote(pollUpdate.vote, {
+      pollEncKey,
+      pollCreatorJid,
+      pollMsgId: creationMsgKey.id,
+      voterJid,
+    });
+    const aggregated = aggregateVotes(
+      {
+        message: pollEntry.message,
+        pollUpdates: [{ pollUpdateMessageKey: msg.key, vote: voteMsg }],
+      },
+      pollCreatorJid
+    );
+    const chosen = (aggregated || []).find((opt) => opt.voters && opt.voters.length > 0);
+    if (!chosen) return null;
+    const mapped = pollEntry.optionMap.get(chosen.name);
+    if (!mapped) {
+      logger?.warn({ chosen: chosen.name }, 'Poll vote did not match known option map');
+      return null;
+    }
+    return mapped;
+  } catch (err) {
+    logger?.warn({ err, pollId: creationMsgKey.id }, 'Failed to decrypt poll vote');
+    return null;
+  }
 }
 
 export function registerMessageHandler(sock, logger, deps = {}) {
@@ -94,6 +188,20 @@ export function registerMessageHandler(sock, logger, deps = {}) {
       }
 
       try {
+        if (details.hasPollUpdate) {
+          const mappedValue = resolvePollVoteValue(msg, sock, logger, deps);
+          if (!mappedValue) continue;
+          const result = await sendText({
+            platform_user_id: details.jid,
+            display_name: details.name,
+            text: mappedValue,
+            message_id: details.id,
+            admin_identity: details.adminIdentity,
+          });
+          await sendResponses(sock, details.jid, result, logger, deps);
+          continue;
+        }
+
         if (details.hasDocument) {
           const media = await downloadMedia(
             msg,
@@ -145,6 +253,28 @@ export async function sendResponses(sock, jid, result, logger, deps = {}) {
   for (const item of result?.messages || []) {
     if (item.type === 'text' && item.text) {
       await sock.sendMessage(jid, { text: item.text });
+    } else if (item.type === 'poll' && item.title && Array.isArray(item.options)) {
+      try {
+        const sent = await sock.sendMessage(jid, {
+          poll: {
+            name: item.title,
+            values: item.options.map((o) => o.label),
+            selectableCount: 1,
+          },
+        });
+        if (sent?.key?.id && sent?.message) {
+          recordSentPoll(sent.key.id, {
+            message: sent.message,
+            jid,
+            options: item.options,
+          });
+        }
+      } catch (err) {
+        logger?.warn({ err, jid }, 'Poll send failed; falling back to text');
+        if (item.fallback_text) {
+          await sock.sendMessage(jid, { text: item.fallback_text });
+        }
+      }
     } else if (item.type === 'document') {
       let buffer = null;
       if (item.resource_id) {
@@ -165,6 +295,14 @@ export async function sendResponses(sock, jid, result, logger, deps = {}) {
 
   for (const note of result?.notifications || []) {
     if (!note?.jid || !note?.text) continue;
+    if (note.notification_id) {
+      if (sentNotifications.has(note.notification_id)) continue;
+      if (sentNotifications.size >= MAX_NOTIFICATIONS) {
+        const oldest = sentNotifications.keys().next().value;
+        if (oldest !== undefined) sentNotifications.delete(oldest);
+      }
+      sentNotifications.set(note.notification_id, Date.now());
+    }
     try {
       await sock.sendMessage(note.jid, { text: note.text });
       await new Promise((r) => setTimeout(r, 100));
@@ -176,5 +314,11 @@ export async function sendResponses(sock, jid, result, logger, deps = {}) {
 
 export function _resetGatewayStateForTests() {
   seen.clear();
+  sentPolls.clear();
+  sentNotifications.clear();
   rateBuckets.clear();
+}
+
+export function _getSentPollsSizeForTests() {
+  return sentPolls.size;
 }

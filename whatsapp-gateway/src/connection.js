@@ -7,7 +7,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
 import pino from 'pino';
-import { registerMessageHandler } from './messageHandler.js';
+import { createAuthSyncManager, restoreAuthState } from './authSync.js';
+import { getPollMessage, registerMessageHandler } from './messageHandler.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info_baileys';
@@ -16,6 +17,7 @@ let reconnectTimer = null;
 let reconnectAttempt = 0;
 let stopping = false;
 let currentSocket = null;
+let authSyncManager = null;
 let connectionState = 'disconnected';
 
 export function getConnectionStatus() {
@@ -40,7 +42,17 @@ export async function startWhatsApp() {
     currentSocket = null;
   }
 
+  await restoreAuthState(AUTH_DIR, logger);
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  if (!authSyncManager) {
+    authSyncManager = createAuthSyncManager(AUTH_DIR, logger);
+  }
+  const origKeysSet = state.keys.set.bind(state.keys);
+  state.keys.set = async (data) => {
+    await origKeysSet(data);
+    authSyncManager?.scheduleSync();
+  };
+
   let version;
   try {
     const waInfo = await fetchLatestWaWebVersion({});
@@ -64,10 +76,14 @@ export async function startWhatsApp() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     browser: Browsers.ubuntu('Chrome'),
+    getMessage: async (key) => getPollMessage(key?.id),
   });
   currentSocket = sock;
 
-  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('creds.update', async () => {
+    await saveCreds();
+    authSyncManager?.scheduleSync();
+  });
   const pairingPhone = (process.env.WHATSAPP_PAIRING_PHONE || '').replace(/\D/g, '');
   let pairingRequested = false;
 
@@ -93,6 +109,7 @@ export async function startWhatsApp() {
       connectionState = 'open';
       reconnectAttempt = 0;
       logger.info('WhatsApp linked and connected');
+      authSyncManager?.scheduleSync();
     }
     if (connection === 'close') {
       connectionState = 'closed';
@@ -127,6 +144,9 @@ export async function stopWhatsApp() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+  if (authSyncManager) {
+    await authSyncManager.flushSync();
   }
   if (currentSocket) {
     try {
