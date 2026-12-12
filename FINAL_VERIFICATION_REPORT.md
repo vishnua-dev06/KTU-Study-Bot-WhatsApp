@@ -23,8 +23,8 @@
 ---
 
 ## 2. Final Test Counts & Results (Mocked vs Real)
-- **Python (`.\.venv\Scripts\python.exe -m pytest -v backend/tests`)**: **18 passed** (real FastAPI `TestClient` + `data/` catalogue; **mocked** `FakeMongoDB` and `FakeGridFSBucket`).
-- **Node.js (`cd whatsapp-gateway && npm test`)**: **17 passed** (real Node.js ESM + `node:http` health server; **mocked** Baileys socket/poll crypto and `fetch`).
+- **Python (`.\.venv\Scripts\python.exe -m pytest -v backend/tests`)**: **20 passed** (real FastAPI `TestClient` + `data/` catalogue; **mocked** `FakeMongoDB` and `FakeGridFSBucket`).
+- **Node.js (`cd whatsapp-gateway && npm test`)**: **20 passed** (real Node.js ESM + `node:http` health server; **mocked** Baileys socket/poll/interactive crypto and `fetch`).
 - **Syntax & Config**: `compileall` (exit 0), `node --check` on all 6 gateway files (exit 0), `render.yaml` YAML check (PASS), `npm ci --omit=dev --dry-run` (PASS).
 
 ---

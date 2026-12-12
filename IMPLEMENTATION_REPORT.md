@@ -1,5 +1,8 @@
 # Implementation Report — KTU Study Bot (WhatsApp Edition)
 
+> [!NOTE]
+> **Historical Milestone Report:** This report documents the initial stabilization milestone (when PostgreSQL/`asyncpg` was used). The project now uses **MongoDB (`pymongo`)**, **MongoDB GridFS**, **interactive WhatsApp buttons/lists**, and **persistent `whatsapp_auth` sync**. See [ARCHITECTURE.md](ARCHITECTURE.md) and [FINAL_OPEN_SOURCE_READINESS_REPORT.md](FINAL_OPEN_SOURCE_READINESS_REPORT.md) for current details.
+
 **Date:** 2026-12-11  
 **Status:** Implementation Complete (verified via automated mocked unit/API tests; live PostgreSQL & live WhatsApp QR pairing require target environment credentials).
 

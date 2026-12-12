@@ -1,8 +1,10 @@
 import {
   decryptPollVote,
   downloadMediaMessage,
+  generateWAMessageFromContent,
   getAggregateVotesInPollMessage,
   jidNormalizedUser,
+  proto,
 } from '@whiskeysockets/baileys';
 import { readFile } from 'node:fs/promises';
 import {
@@ -89,6 +91,26 @@ export function isPrivateUserMessage(msg) {
   return true;
 }
 
+export function extractInteractiveReplyId(content) {
+  const nativeJson = content?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+  if (nativeJson) {
+    try {
+      const parsed = JSON.parse(nativeJson);
+      if (parsed?.id !== undefined && parsed?.id !== null) {
+        return String(parsed.id);
+      }
+    } catch {
+      // Ignore malformed nativeFlowResponseMessage JSON
+    }
+  }
+  return (
+    content?.buttonsResponseMessage?.selectedButtonId ||
+    content?.listResponseMessage?.singleSelectReply?.selectedRowId ||
+    content?.templateButtonReplyMessage?.selectedId ||
+    ''
+  );
+}
+
 export function extractMessageDetails(msg) {
   const content = msg?.message;
   if (!content) return null;
@@ -96,7 +118,9 @@ export function extractMessageDetails(msg) {
   const id = msg.key.id || null;
   const name = msg.pushName || '';
   const adminIdentity = (msg.key.remoteJidAlt || jid).split('@')[0];
+  const interactiveId = extractInteractiveReplyId(content);
   const text = (
+    interactiveId ||
     content.conversation ||
     content.extendedTextMessage?.text ||
     content.imageMessage?.caption ||
@@ -246,6 +270,114 @@ export function registerMessageHandler(sock, logger, deps = {}) {
   });
 }
 
+export function buildInteractiveButtons(item) {
+  const options = Array.isArray(item?.options) ? item.options : [];
+  if (options.length <= 3) {
+    return {
+      flowName: 'quick_reply',
+      buttons: options.map((opt) => ({
+        name: 'quick_reply',
+        buttonParamsJson: JSON.stringify({
+          display_text: String(opt.label || opt.value).slice(0, 24),
+          id: String(opt.value),
+        }),
+      })),
+    };
+  }
+  return {
+    flowName: 'single_select',
+    buttons: [
+      {
+        name: 'single_select',
+        buttonParamsJson: JSON.stringify({
+          title: '📋 Choose Option',
+          sections: [
+            {
+              title: String(item.title || 'Menu').slice(0, 24),
+              rows: options.map((opt) => {
+                const label = String(opt.label || opt.value);
+                return {
+                  title: label.slice(0, 24),
+                  description: label.length > 24 ? label.slice(0, 72) : '',
+                  id: String(opt.value),
+                };
+              }),
+            },
+          ],
+        }),
+      },
+    ],
+  };
+}
+
+export async function sendInteractiveMessage(sock, jid, item, logger, deps = {}) {
+  if (process.env.INTERACTIVE_MODE === 'text') {
+    if (item.fallback_text) {
+      await sock.sendMessage(jid, { text: item.fallback_text });
+    }
+    return;
+  }
+
+  const buildMsg = deps.generateWAMessageFromContent || generateWAMessageFromContent;
+  const IM = proto.Message.InteractiveMessage;
+  const { flowName, buttons } = buildInteractiveButtons(item);
+  const userJid = sock?.user?.id ? jidNormalizedUser(sock.user.id) : jid;
+
+  try {
+    const waMsg = buildMsg(
+      jid,
+      {
+        viewOnceMessage: {
+          message: {
+            messageContextInfo: {
+              deviceListMetadata: {},
+              deviceListMetadataVersion: 2,
+            },
+            interactiveMessage: IM.create({
+              header: IM.Header.create({
+                title: String(item.title || '').slice(0, 60),
+                hasMediaAttachment: false,
+              }),
+              body: IM.Body.create({
+                text: String(item.body || item.fallback_text || ''),
+              }),
+              footer: IM.Footer.create({
+                text: String(item.footer || 'Tap a button or reply with a number'),
+              }),
+              nativeFlowMessage: IM.NativeFlowMessage.create({
+                buttons,
+              }),
+            }),
+          },
+        },
+      },
+      { userJid }
+    );
+
+    await sock.relayMessage(jid, waMsg.message, {
+      messageId: waMsg.key.id,
+      additionalNodes: [
+        {
+          tag: 'biz',
+          attrs: {},
+          content: [
+            {
+              tag: 'interactive',
+              attrs: { type: 'native_flow', v: '1' },
+              content: [{ tag: 'native_flow', attrs: { name: flowName } }],
+            },
+          ],
+        },
+      ],
+    });
+  } catch (err) {
+    logger?.warn({ err, jid }, 'Interactive button send failed; falling back to text');
+    if (item.fallback_text) {
+      await sock.sendMessage(jid, { text: item.fallback_text });
+    }
+  }
+}
+
 export async function sendResponses(sock, jid, result, logger, deps = {}) {
   const fetchFile = deps.fetchResourceFile || fetchResourceFile;
   const readLocal = deps.readFile || readFile;
@@ -253,6 +385,8 @@ export async function sendResponses(sock, jid, result, logger, deps = {}) {
   for (const item of result?.messages || []) {
     if (item.type === 'text' && item.text) {
       await sock.sendMessage(jid, { text: item.text });
+    } else if (item.type === 'interactive' && Array.isArray(item.options)) {
+      await sendInteractiveMessage(sock, jid, item, logger, deps);
     } else if (item.type === 'poll' && item.title && Array.isArray(item.options)) {
       try {
         const sent = await sock.sendMessage(jid, {

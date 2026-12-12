@@ -1,58 +1,109 @@
 # KTU Study Bot (WhatsApp-Only) — System Architecture
 
-## 1. High-Level Design
+## 1. System Overview
 
-KTU Study Bot uses a **two-service decoupled architecture** with a strict separation of concerns:
+KTU Study Bot uses a **two-service decoupled architecture** separating WhatsApp Web protocol handling from academic business logic and persistence:
 
-- **WhatsApp Gateway (`whatsapp-gateway/`)**: Node.js (ESM) + `@whiskeysockets/baileys`. Owns WhatsApp Web socket lifecycle, QR code pairing, linked-device credentials (`auth_info_baileys/`), private-chat filtering, media download/upload, and outbound message delivery. Contains **zero** academic business logic.
-- **Python Backend (`backend/`)**: FastAPI + `asyncpg` + PostgreSQL. Owns internal API authentication, student conversation state machine, KTU subject catalogue lookup (`data/`), resource metadata & request tracking, admin workflows, and file storage (`storage/resources/`). Contains **zero** WhatsApp protocol dependencies.
+- **WhatsApp Gateway (`whatsapp-gateway/`, Node.js ESM + `@whiskeysockets/baileys` `6.7.24`)**: Manages WhatsApp Web socket lifecycle, QR / Pairing-Code login, MongoDB-synced auth persistence (`authSync.js`), interactive button/list/poll rendering and response extraction, private-chat filtering, per-JID rate limiting, and media upload/download. Contains **zero** KTU academic logic.
+- **Python Backend (`backend/`, FastAPI + `pymongo` `AsyncMongoClient`)**: Owns Bearer-authenticated internal APIs, conversation state machine, 6-branch / 418-subject catalogue lookup (`data/`), MongoDB persistence, GridFS or local file storage, admin workflows, and waiting-student notifications. Contains **zero** WhatsApp protocol dependencies.
 
-```text
-+-------------------+         +-----------------------------+         +------------------------+
-|  Student / Admin  | <-----> |  WhatsApp Gateway (Node.js) | <-----> | Python Backend (FastAPI)|
-|   WhatsApp App    |  WA Web |  Baileys + Message Handler  |  HTTP   |  State Machine + API   |
-+-------------------+         +-----------------------------+  Bearer +------------------------+
-                                                                           |              |
-                                                                           v              v
-                                                                     +----------+   +-----------+
-                                                                     |PostgreSQL|   | storage/  |
-                                                                     |(asyncpg) |   | resources/|
-                                                                     +----------+   +-----------+
+```mermaid
+flowchart LR
+    U["Student / Admin (WhatsApp)"] <-->|"WhatsApp Web"| GW["WhatsApp Gateway (Node.js + Baileys)"]
+    GW -->|"HTTPS / Bearer Token\nPOST /internal/message\nPOST /internal/upload\nGET /internal/files/{id}\nGET|PUT|DELETE /internal/auth-state"| API["Python Backend (FastAPI)"]
+    API <-->|"AsyncMongoClient"| DB[("MongoDB Atlas / MongoDB\nCollections + GridFS")]
+    API <-->|"STORAGE_BACKEND=local"| FS[("Local Disk\nstorage/resources/")]
+    API -->|"Read-only"| CAT["Subject Catalogue\ndata/ (418 subjects)"]
 ```
 
 ---
 
-## 2. Component Breakdown
+## 2. Backend Architecture (`backend/app/`)
 
-### 2.1 WhatsApp Gateway (`whatsapp-gateway/src/`)
-- **`index.js`**: Entry point; validates `INTERNAL_API_TOKEN` and handles `SIGINT`/`SIGTERM` graceful shutdown.
-- **`connection.js`**: Initializes `useMultiFileAuthState('./auth_info_baileys')`, creates `makeWASocket`, renders QR via `qrcode-terminal`, persists `creds.update`, and triggers reconnects on non-`loggedOut` closures.
-- **`messageHandler.js`**: Listens to `messages.upsert` (`type === 'notify'`). Filters out `fromMe`, group JIDs (`@g.us`), and `status@broadcast`. Extracts text/captions or downloads `documentMessage` buffers, forwards to FastAPI via `backendClient.js`, and dispatches returned `text` and `document` messages.
-- **`backendClient.js`**: Wraps `fetch` calls to `POST /internal/message` (JSON) and `POST /internal/upload` (multipart `FormData`) with `Authorization: Bearer <INTERNAL_API_TOKEN>`.
-
-### 2.2 Python Backend (`backend/app/`)
-- **`config.py`**: Loads `.env` from repository root (`DATABASE_URL`, `INTERNAL_API_TOKEN`, `WHATSAPP_ADMINS`, `STORAGE_DIR`, `MAX_UPLOAD_MB`).
-- **`api/main.py`**: FastAPI application exposing:
-  - `GET /health` (unauthenticated health probe)
-  - `POST /internal/message` (Bearer-protected text message handler)
-  - `POST /internal/upload` (Bearer-protected multipart file upload, extension allowlist, size limit)
-- **`core/catalog.py`**: Wraps `data.DATA` (`cse`, `ece`, `eee`, `ice`, `me`, `civil`), `SCHEMES`, `BRANCHES`, `CATEGORIES`, and `parse_subject()`.
-- **`database/db.py`**: Manages `asyncpg` connection pool and initializes tables on startup.
-- **`services/chatbot.py`**: Implements the conversational state machine (`home` → `scheme` → `semester` → `branch` → `subject` → `category`, plus `await_upload`), resource delivery, request logging, and `!admin`/`!stats`/`!list`/`!upload`/`!delete` commands.
+- **`config.py`**: Loads `.env`, adds repo root to `sys.path` for `data/` imports, normalizes `WHATSAPP_ADMINS` to digits-only, and configures `STORAGE_BACKEND` (`local` default for Docker/VPS, `gridfs` for Render), `MAX_UPLOAD_MB`, `SESSION_TTL_HOURS`, and rate-limit settings.
+- **`api/main.py`**: FastAPI app with `lifespan` startup/shutdown, `secrets.compare_digest` Bearer auth (`authorize`), sliding-window rate limiter, and endpoints:
+  - `GET /health` — pings MongoDB and returns `ok` or `degraded`.
+  - `POST /internal/message` — processes incoming text/button/poll replies.
+  - `POST /internal/upload` — validates admin + `await_upload` state *before* writing bytes, validates extension/size/SHA-256, and persists to GridFS or `storage/resources/`.
+  - `GET /internal/files/{resource_id}` — streams GridFS objects in 64 KB chunks (`StreamingResponse`) or serves local files (`FileResponse`) with path-jail & header sanitization.
+  - `GET | PUT | DELETE /internal/auth-state` — manages Baileys auth snapshots in `whatsapp_auth`.
+- **`core/catalog.py`**: Loads `data/` (6 branches, 418 subjects) and provides deterministic `search_subject()` and `match_subject_in_list()`.
+- **`services/chatbot.py`**: Implements the conversational state machine, `interactive_reply()` menu builder, admin commands (`!admin`, `!stats`, `!list`, `!requests`, `!upload`, `!delete`, `!broadcast`, `!addadmin`, `!removeadmin`), and `_fulfill_and_build_notifications()`.
+- **`services/rate_limiter.py`**: Thread-safe sliding-window rate limiter keyed by `platform_user_id`.
 
 ---
 
-## 3. Data Model (PostgreSQL)
+## 3. WhatsApp Gateway Architecture (`whatsapp-gateway/src/`)
 
-- **`platform_users`**: `id`, `platform_user_id` (WhatsApp JID, unique), `display_name`, `created_at`, `last_seen_at`.
-- **`conversations`**: `platform_user_id` (PK), `state` (JSONB), `updated_at`.
-- **`resources`**: `id`, `category`, `year`, `branch`, `semester`, `subject`, `storage_path`, `file_name`, `video_url`, `legacy_telegram_file_id`, `created_at`. Indexed on `(category, year, branch, semester, subject)`.
-- **`resource_requests`**: `id`, `platform_user_id`, `category`, `year`, `branch`, `semester`, `subject`, `created_at`.
+- **`index.js`**: Validates `INTERNAL_API_TOKEN`, starts the HTTP health server (`0.0.0.0:$PORT`) for Render compatibility, initializes Baileys, and handles `SIGINT`/`SIGTERM` graceful shutdown.
+- **`healthServer.js`**: Lightweight `node:http` server exposing `GET /`, `/health`, and `/status` (never exposing QR codes, tokens, or credentials).
+- **`connection.js`**: Restores auth via `authSync.js`, initializes `useMultiFileAuthState`, fetches live WhatsApp Web version (`fetchLatestWaWebVersion`), supports `WHATSAPP_PAIRING_PHONE` pairing codes or terminal QR, wires `getMessage` for poll decryption, and handles single-flight `handleSocketClose()` with `401` (`loggedOut`) auto-cleanup (capped at 3 consecutive recoveries).
+- **`authSync.js`**: Restores `AUTH_DIR` atomically on startup (refusing empty/invalid remote snapshots), debounce-syncs updates/deletions every 3s, enforces HTTPS for remote `BACKEND_URL`, and implements `clearAuthState()`.
+- **`messageHandler.js`**: Filters private chats (`@g.us`, `@broadcast`, `fromMe` excluded), deduplicates locally (`MAX_SEEN=5000`), enforces gateway rate limits, extracts `NativeFlow`/button/list/poll responses, sends `quick_reply` (<=3 options) or `single_select` (>3 options) with text fallback, and dispatches `notifications` to intended student JIDs.
+- **`backendClient.js`**: HTTP client with `65s` default timeout (`BACKEND_TIMEOUT_MS`) and 1-time cold-start retry on `502`/`503`/`504`.
 
 ---
 
-## 4. Security & Trust Boundaries
+## 4. Database & File Storage Architecture (MongoDB)
 
-- **Public/Untrusted Boundary**: WhatsApp users messaging the linked number. Only private chats are processed; admin commands are restricted to phone numbers in `WHATSAPP_ADMINS`.
-- **Internal Boundary**: `whatsapp-gateway` → `backend` over `127.0.0.1:8000` (or private network) authenticated via `INTERNAL_API_TOKEN` using `secrets.compare_digest`. `/internal/*` must never be exposed to the public internet.
-- **Sensitive Assets**: `whatsapp-gateway/auth_info_baileys/` (WhatsApp session keys), `.env` files, PostgreSQL credentials, and `storage/resources/`.
+| Collection | Key Indexes | Purpose |
+| :--- | :--- | :--- |
+| `platform_users` | `platform_user_id` (unique) | Registered WhatsApp users and `last_seen_at` |
+| `resources` | `id` (unique), lookup `(category, year, branch, semester, subject)`, partial unique `(..., file_sha256)` & `(..., video_url)` | Uploaded resource metadata (`gridfs_file_id` or `storage_path`) |
+| `resource_requests` | `(subject, status)` | Missing-resource requests (`open` / `fulfilled`) |
+| `conversations` | `platform_user_id` (unique) | Persistent user navigation state & TTL timestamp |
+| `processed_messages` | `message_id` (unique), `created_at` | Persistent duplicate-message suppression |
+| `admin_users` | `phone_number` (unique) | Authorized admin phone numbers |
+| `audit_logs` | `created_at` (desc) | Admin upload, delete, broadcast, and admin-change logs |
+| `resource_categories` | `code` | Seeded categories (`notes`, `pyq`, `model`, `video`) |
+| `counters` | `_id` | Auto-increment integer IDs for `resources.id` |
+| `whatsapp_auth` | `filename` (unique) | Base64-encoded Baileys `creds.json` & key files |
+| `fs.files` / `fs.chunks` | GridFS default | Binary document chunks when `STORAGE_BACKEND=gridfs` |
+
+---
+
+## 5. Authentication & `401` Recovery Flow
+
+```mermaid
+sequenceDiagram
+    participant GW as Gateway (Baileys)
+    participant BE as Backend (/internal/auth-state)
+    participant MDB as MongoDB (whatsapp_auth)
+
+    GW->>BE: GET /internal/auth-state (on startup if local creds missing)
+    BE->>MDB: find({})
+    MDB-->>BE: creds.json + key files
+    BE-->>GW: base64 snapshot
+    GW->>GW: Atomic write (.tmp -> rename) into AUTH_DIR
+    GW->>GW: Connect WhatsApp socket
+    Note over GW,MDB: On DisconnectReason.loggedOut (401)
+    GW->>GW: Cancel pending sync & remove AUTH_DIR
+    GW->>BE: DELETE /internal/auth-state
+    BE->>MDB: delete_many({})
+    GW->>GW: Reconnect & request fresh pairing code / QR
+```
+
+---
+
+## 6. Student, Admin & Notification Flows
+
+```mermaid
+flowchart TD
+    S["Student sends Hi / taps button"] --> Menu["Main Menu (Interactive List / Text)"]
+    Menu -->|"1 / Tap"| Scheme["Scheme (Quick Reply: 2024 / 2019)"]
+    Scheme --> Sem["Semester (1-8)"]
+    Sem --> Branch["Branch (CSE/ECE/EEE/ICE/ME/Civil)"]
+    Branch --> Subj["Subject (List / Number / Code / Name)"]
+    Subj --> Cat["Category (Notes/PYQ/Model/Videos/Request)"]
+    Cat -->|"Resource exists"| Deliver["Stream PDF via /internal/files/{id} or Video URL"]
+    Cat -->|"Missing"| Req["Save open request + notify admins"]
+    Admin["Admin: !upload + PDF or URL"] --> Fulfill["Save resource + mark matching requests fulfilled"]
+    Fulfill --> Notify["Gateway sends notification to each waiting student JID"]
+```
+
+---
+
+## 7. Deployment & Environment Configuration
+
+- **Render Free (`render.yaml`)**: Both FastAPI (`$PORT`) and Gateway (`$PORT` via `healthServer.js`) run as Free Web Services connected to **MongoDB Atlas M0** with `STORAGE_BACKEND=gridfs` and `MAX_UPLOAD_MB=15`.
+- **Docker / Linux VPS (`docker-compose.yml`)**: Runs `mongo:7`, `backend` (`127.0.0.1:8000`), and `whatsapp-gateway` with persistent volumes (`mongo_data`, `ktu_storage`, `wa_auth`) and `STORAGE_BACKEND=local`.

@@ -344,6 +344,50 @@ def test_auth_state_endpoints_validation_and_sync(fake_env):
         assert client.get("/internal/auth-state", headers=AUTH).json()["files"] == []
 
 
+def test_health_degraded_on_db_failure_and_rate_limit(fake_env, monkeypatch):
+    from app.api import main
+    from app.database import db
+    import asyncio, pytest
+
+    fake_db, _ = fake_env
+    monkeypatch.setattr(db, "DATABASE_URL", "")
+    with pytest.raises(RuntimeError, match="DATABASE_URL is missing"):
+        asyncio.run(db.connect())
+
+    async def _fail_ping(_name):
+        raise ConnectionError("MongoDB unreachable")
+
+    monkeypatch.setattr(fake_db, "command", _fail_ping)
+    with TestClient(app) as client:
+        h = client.get("/health")
+        assert h.status_code == 200
+        assert h.json()["status"] == "degraded"
+        assert h.json()["database"] == "unavailable"
+
+        # Rate limit triggers after RATE_LIMIT_MAX_REQUESTS
+        monkeypatch.setattr(main.rate_limiter, "max_requests", 2)
+        main.rate_limiter.reset()
+        jid = "919000000099@s.whatsapp.net"
+        r1 = client.post("/internal/message", headers=AUTH, json={"platform_user_id": jid, "text": "hi"})
+        r2 = client.post("/internal/message", headers=AUTH, json={"platform_user_id": jid, "text": "hi"})
+        r3 = client.post("/internal/message", headers=AUTH, json={"platform_user_id": jid, "text": "hi"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert "too quickly" in r3.json()["messages"][0]["text"].lower()
+
+
+def test_non_admin_cannot_run_admin_commands(fake_env):
+    student_jid = "919000000055@s.whatsapp.net"
+    with TestClient(app) as client:
+        resp = client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": student_jid, "text": "!stats"},
+        )
+        assert resp.status_code == 200
+        # Non-admin receives normal home/menu, never admin stats
+        assert "Admin statistics" not in str(resp.json())
+
+
 def test_waiting_students_notified_on_document_and_video_upload(fake_env):
     fake_db, _ = fake_env
     admin_jid = "919999999999@s.whatsapp.net"

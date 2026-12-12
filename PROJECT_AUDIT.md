@@ -1,4 +1,7 @@
-# KTU Study Bot (WhatsApp-Only) — Comprehensive Project Audit
+# KTU Study Bot (WhatsApp-Only) — Initial Audit (Historical Baseline)
+
+> [!NOTE]
+> **Historical Baseline Document:** This audit captured the initial codebase state prior to refactoring. Since this audit, the project was migrated to **MongoDB + GridFS**, interactive WhatsApp menus, persistent `whatsapp_auth` synchronization with `401` recovery, and **40 automated tests** (`20` Python + `20` Node.js). See [ARCHITECTURE.md](ARCHITECTURE.md), [TEST_REPORT.md](TEST_REPORT.md), and [FINAL_OPEN_SOURCE_READINESS_REPORT.md](FINAL_OPEN_SOURCE_READINESS_REPORT.md) for the current state.
 
 **Audit Date:** 2026-12-11  
 **Source Archive:** `KTU-Study-Bot-WhatsApp.zip` (preserved unmodified)  

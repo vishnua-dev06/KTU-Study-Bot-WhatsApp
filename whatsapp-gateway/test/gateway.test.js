@@ -18,12 +18,15 @@ import {
   _getSentPollsSizeForTests,
   _resetGatewayStateForTests,
   allowRate,
+  buildInteractiveButtons,
+  extractInteractiveReplyId,
   extractMessageDetails,
   getPollMessage,
   isDuplicateLocal,
   isPrivateUserMessage,
   recordSentPoll,
   resolvePollVoteValue,
+  sendInteractiveMessage,
   sendResponses,
 } from '../src/messageHandler.js';
 import { sendTextToBackend } from '../src/backendClient.js';
@@ -495,4 +498,90 @@ test('handleSocketClose recovers from 401 loggedOut, prevents duplicate reconnec
   assert.equal(halted.scheduled, false);
   assert.equal(halted.reason, 'max_logged_out_reached');
   _resetConnectionStateForTests();
+});
+
+test('buildInteractiveButtons uses quick_reply for <=3 options and single_select for >3', () => {
+  const quick = buildInteractiveButtons({
+    title: 'Scheme',
+    options: [
+      { label: '2024 Scheme', value: '1' },
+      { label: '2019 Scheme', value: '2' },
+    ],
+  });
+  assert.equal(quick.flowName, 'quick_reply');
+  assert.equal(quick.buttons.length, 2);
+
+  const list = buildInteractiveButtons({
+    title: 'Main Menu',
+    options: [
+      { label: '1. Notes', value: '1' },
+      { label: '2. Search', value: '2' },
+      { label: '3. Request', value: '3' },
+      { label: '4. Trending', value: '4' },
+    ],
+  });
+  assert.equal(list.flowName, 'single_select');
+  assert.equal(list.buttons[0].name, 'single_select');
+});
+
+test('extractInteractiveReplyId parses nativeFlowResponseMessage, buttonsResponseMessage, and listResponseMessage', () => {
+  assert.equal(
+    extractInteractiveReplyId({
+      interactiveResponseMessage: {
+        nativeFlowResponseMessage: { paramsJson: JSON.stringify({ id: '2' }) },
+      },
+    }),
+    '2'
+  );
+  assert.equal(
+    extractInteractiveReplyId({ buttonsResponseMessage: { selectedButtonId: '1' } }),
+    '1'
+  );
+  assert.equal(
+    extractInteractiveReplyId({
+      listResponseMessage: { singleSelectReply: { selectedRowId: 'back' } },
+    }),
+    'back'
+  );
+});
+
+test('sendInteractiveMessage relays NativeFlow message and falls back to text on error', async () => {
+  const relayed = [];
+  const okSock = {
+    user: { id: '919999:1@s.whatsapp.net' },
+    relayMessage: async (jid, message, opts) => relayed.push({ jid, message, opts }),
+  };
+  await sendInteractiveMessage(
+    okSock,
+    '9198@s.whatsapp.net',
+    {
+      title: 'Scheme',
+      body: 'Choose',
+      options: [{ label: '2024', value: '1' }],
+      fallback_text: 'Reply 1',
+    },
+    null
+  );
+  assert.equal(relayed.length, 1);
+  assert.equal(relayed[0].opts.additionalNodes[0].tag, 'biz');
+
+  const fallback = [];
+  const failSock = {
+    user: { id: '919999:1@s.whatsapp.net' },
+    relayMessage: async () => { throw new Error('Relay blocked'); },
+    sendMessage: async (jid, payload) => fallback.push({ jid, payload }),
+  };
+  await sendInteractiveMessage(
+    failSock,
+    '9198@s.whatsapp.net',
+    {
+      title: 'Scheme',
+      body: 'Choose',
+      options: [{ label: '2024', value: '1' }],
+      fallback_text: 'Reply 1',
+    },
+    null
+  );
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].payload.text, 'Reply 1');
 });

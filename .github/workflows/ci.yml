@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    name: Python Backend Checks & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Compile check
+        run: python -m compileall -q backend data
+      - name: Run pytest (mocked MongoDB)
+        run: pytest -v backend/tests
+
+  node-tests:
+    name: WhatsApp Gateway Checks & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: whatsapp-gateway
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: whatsapp-gateway/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Syntax check
+        run: |
+          for f in src/*.js test/*.js; do
+            node --check "$f"
+          done
+      - name: Run node --test (mocked Baileys & fetch)
+        run: npm test
+
+  config-validation:
+    name: Validate Render & Env Templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate render.yaml
+        run: |
+          pip install pyyaml
+          python -c "import yaml; d=yaml.safe_load(open('render.yaml')); assert len(d['services'])==2"
+      - name: Verify no .env committed
+        run: |
+          test ! -f .env
+          test ! -f whatsapp-gateway/.env

@@ -133,9 +133,6 @@ def resolve_mime_type(file_name: str | None, stored_mime: str | None = None) -> 
     return "application/pdf"
 
 
-MAX_POLL_OPTIONS = 12
-
-
 def reply(*texts: str, notifications: list[dict] | None = None) -> dict:
     payload: dict = {
         "messages": [{"type": "text", "text": t} for t in texts if t]
@@ -145,36 +142,34 @@ def reply(*texts: str, notifications: list[dict] | None = None) -> dict:
     return payload
 
 
-def poll_reply(
+def interactive_reply(
     title: str,
     options: list[dict],
     fallback_text: str,
     notifications: list[dict] | None = None,
 ) -> dict:
-    """Build single-select poll message(s), chunked at 12 options max."""
+    """Build interactive button/list message with text fallback."""
     if not options:
         return reply(fallback_text, notifications=notifications)
 
-    chunks = [
-        options[i : i + MAX_POLL_OPTIONS]
-        for i in range(0, len(options), MAX_POLL_OPTIONS)
-    ]
-    total = len(chunks)
-    messages: list[dict] = []
-    for idx, chunk in enumerate(chunks, 1):
-        chunk_title = f"{title} (Part {idx}/{total})" if total > 1 else title
-        messages.append(
+    payload: dict = {
+        "messages": [
             {
-                "type": "poll",
-                "title": chunk_title,
-                "options": chunk,
-                "fallback_text": fallback_text if idx == 1 else "",
+                "type": "interactive",
+                "title": title,
+                "body": fallback_text,
+                "footer": "Tap a button or reply with a number",
+                "options": options,
+                "fallback_text": fallback_text,
             }
-        )
-    payload: dict = {"messages": messages}
+        ]
+    }
     if notifications:
         payload["notifications"] = notifications
     return payload
+
+
+poll_reply = interactive_reply
 
 
 def _welcome_response() -> dict:

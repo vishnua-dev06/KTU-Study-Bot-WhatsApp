@@ -9,7 +9,7 @@ def run(coro):
 
 
 def _msg_text(msg: dict) -> str:
-    if msg["type"] == "poll":
+    if msg["type"] in {"poll", "interactive"}:
         return f"{msg.get('title', '')}\n{msg.get('fallback_text', '')}"
     return msg.get("text", "")
 
@@ -19,28 +19,28 @@ def test_full_student_navigation_and_missing_request(fake_env):
     jid = "919876543210@s.whatsapp.net"
 
     r1 = run(process_message(jid, "Student A", "Hi", message_id="m1"))
-    assert r1["messages"][0]["type"] == "poll"
+    assert r1["messages"][0]["type"] == "interactive"
     assert "KTU Study Bot" in _msg_text(r1["messages"][0])
 
     r2 = run(process_message(jid, "Student A", "1", message_id="m2"))
-    assert r2["messages"][0]["type"] == "poll"
+    assert r2["messages"][0]["type"] == "interactive"
     assert "Select KTU Scheme" in _msg_text(r2["messages"][0])
 
     r3 = run(process_message(jid, "Student A", "2024", message_id="m3"))
-    assert r3["messages"][0]["type"] == "poll"
+    assert r3["messages"][0]["type"] == "interactive"
     assert "Select Semester" in _msg_text(r3["messages"][0])
 
     r4 = run(process_message(jid, "Student A", "Semester 3", message_id="m4"))
-    assert r4["messages"][0]["type"] == "poll"
+    assert r4["messages"][0]["type"] == "interactive"
     assert "Select Branch" in _msg_text(r4["messages"][0])
 
     r5 = run(process_message(jid, "Student A", "ECE", message_id="m5"))
-    assert r5["messages"][0]["type"] == "poll"
+    assert r5["messages"][0]["type"] == "interactive"
     assert "ECE" in _msg_text(r5["messages"][0])
 
     # Select by number (typed fallback)
     r6 = run(process_message(jid, "Student A", "3", message_id="m6"))
-    assert r6["messages"][0]["type"] == "poll"
+    assert r6["messages"][0]["type"] == "interactive"
     assert "PCECT303" in _msg_text(r6["messages"][0])
     assert "Analog Circuits" in _msg_text(r6["messages"][0])
 
@@ -60,37 +60,37 @@ def test_back_home_help_and_invalid_inputs(fake_env):
 
     run(process_message(jid, "S", "1"))  # 2024
     back_to_scheme = run(process_message(jid, "S", "back"))
-    assert back_to_scheme["messages"][0]["type"] == "poll"
+    assert back_to_scheme["messages"][0]["type"] == "interactive"
     assert "Select KTU Scheme" in _msg_text(back_to_scheme["messages"][0])
 
     help_resp = run(process_message(jid, "S", "help"))
     assert "How to use KTU Study Bot" in help_resp["messages"][0]["text"]
 
     home_resp = run(process_message(jid, "S", "menu"))
-    assert home_resp["messages"][0]["type"] == "poll"
+    assert home_resp["messages"][0]["type"] == "interactive"
     assert "KTU Study Bot" in _msg_text(home_resp["messages"][0])
 
 
 def test_search_and_notes_shortcuts(fake_env):
     jid = "919222222222@s.whatsapp.net"
     res = run(process_message(jid, "S", "search network theory"))
-    assert res["messages"][0]["type"] == "poll"
+    assert res["messages"][0]["type"] == "interactive"
     assert "PCECT205" in _msg_text(res["messages"][0])
 
-    # Pick result 1 -> prompts scheme poll
+    # Pick result 1 -> prompts scheme interactive buttons
     pick = run(process_message(jid, "S", "1"))
-    assert pick["messages"][0]["type"] == "poll"
+    assert pick["messages"][0]["type"] == "interactive"
     assert "Select KTU Scheme" in _msg_text(pick["messages"][0])
 
-    # Pick scheme -> goes to category poll
+    # Pick scheme -> goes to category interactive list
     cat = run(process_message(jid, "S", "1"))
-    assert cat["messages"][0]["type"] == "poll"
+    assert cat["messages"][0]["type"] == "interactive"
     assert "Choose Resource" in _msg_text(cat["messages"][0])
 
     # Direct shortcut with multiple matches: notes pcect205 -> pick 1 -> scheme
     run(process_message(jid, "S", "menu"))
     shortcut = run(process_message(jid, "S", "notes pcect205"))
-    assert shortcut["messages"][0]["type"] == "poll"
+    assert shortcut["messages"][0]["type"] == "interactive"
     assert "Search Results" in _msg_text(shortcut["messages"][0])
     picked_shortcut = run(process_message(jid, "S", "1"))
     assert "Select KTU Scheme" in _msg_text(picked_shortcut["messages"][0])
@@ -98,25 +98,21 @@ def test_search_and_notes_shortcuts(fake_env):
     # Direct shortcut with single match: notes pcect303 -> immediate scheme
     run(process_message(jid, "S", "menu"))
     single = run(process_message(jid, "S", "notes pcect303"))
-    assert single["messages"][0]["type"] == "poll"
+    assert single["messages"][0]["type"] == "interactive"
     assert "Select KTU Scheme" in _msg_text(single["messages"][0])
 
 
-def test_subject_menu_chunks_over_12_options(fake_env):
+def test_subject_menu_includes_all_subjects_and_back(fake_env):
     jid = "919444444444@s.whatsapp.net"
     run(process_message(jid, "S", "Hi"))
     run(process_message(jid, "S", "1"))
     run(process_message(jid, "S", "2024"))
     run(process_message(jid, "S", "4"))  # sem4
     resp = run(process_message(jid, "S", "ece"))  # 14 subjects + Back = 15 options
-    assert len(resp["messages"]) == 2
-    assert resp["messages"][0]["type"] == "poll"
-    assert resp["messages"][1]["type"] == "poll"
-    assert "(Part 1/2)" in resp["messages"][0]["title"]
-    assert "(Part 2/2)" in resp["messages"][1]["title"]
-    assert len(resp["messages"][0]["options"]) == 12
-    assert len(resp["messages"][1]["options"]) == 3
-    assert resp["messages"][1]["options"][-1]["value"] == "back"
+    assert len(resp["messages"]) == 1
+    assert resp["messages"][0]["type"] == "interactive"
+    assert len(resp["messages"][0]["options"]) == 15
+    assert resp["messages"][0]["options"][-1]["value"] == "back"
 
 
 def test_duplicate_message_id_and_session_expiry(fake_env):

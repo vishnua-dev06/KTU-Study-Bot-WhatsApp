@@ -265,11 +265,12 @@ async def download_file(
         except (InvalidId, NoFile) as exc:
             raise HTTPException(status_code=404, detail="GridFS file missing") from exc
         file_name = row.get("file_name") or getattr(grid_out, "filename", None) or "resource.pdf"
+        safe_disp = re.sub(r'["\r\n\\]', "_", file_name)
         mime_type = resolve_mime_type(file_name, row.get("mime_type"))
         return StreamingResponse(
             _stream_gridfs(grid_out),
             media_type=mime_type,
-            headers={"Content-Disposition": f'attachment; filename="{file_name}"'},
+            headers={"Content-Disposition": f'attachment; filename="{safe_disp}"'},
         )
 
     if not row.get("storage_path"):

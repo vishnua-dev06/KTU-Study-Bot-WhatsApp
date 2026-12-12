@@ -1,4 +1,7 @@
-# KTU Study Bot (WhatsApp-Only) — Implementation Roadmap
+# KTU Study Bot (WhatsApp-Only) — Implementation Roadmap (Historical)
+
+> [!NOTE]
+> **Status:** All four phases below have been implemented, and the database layer was subsequently migrated from PostgreSQL to **MongoDB** (`pymongo` `AsyncMongoClient` + GridFS). See [CHANGELOG.md](CHANGELOG.md) and [FINAL_OPEN_SOURCE_READINESS_REPORT.md](FINAL_OPEN_SOURCE_READINESS_REPORT.md) for the current state.
 
 This roadmap sequences the fixes and enhancements required to take the audited codebase from a prototype foundation to a stable, secure, maintainable production system.
 

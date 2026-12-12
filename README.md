@@ -1,5 +1,8 @@
 # KTU Study Bot — WhatsApp Edition
 
+[![CI](https://github.com/vishnua-dev06/KTU-Study-Bot-WhatsApp/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnua-dev06/KTU-Study-Bot-WhatsApp/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 A WhatsApp-only KTU B.Tech study companion built with a **Node.js (`@whiskeysockets/baileys`) WhatsApp gateway**, a **Python (FastAPI) backend**, **MongoDB** (`pymongo` `AsyncMongoClient` + GridFS), and optional local disk storage. Students do **not** scan a QR code: only the bot owner links the WhatsApp account once via Linked Devices or Pairing Code.
 
 > **Unofficial integration notice:** `@whiskeysockets/baileys` is an unofficial WhatsApp Web client, not an official Meta API. Automated messaging may violate WhatsApp's terms of service and carries account restriction risk. Use a dedicated test number rather than a personal account.
@@ -51,8 +54,13 @@ pytest -v backend/tests
 cd whatsapp-gateway && npm test
 ```
 
-## Deployment & Secret Rotation
+## Documentation & Governance
 
-- **Render Free (₹0/month)**: See [RENDER_DEPLOYMENT_GUIDE.md](RENDER_DEPLOYMENT_GUIDE.md).
-- **Docker / Linux VPS**: See [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) (uses `STORAGE_BACKEND=local` by default in `docker-compose.yml`).
+- **Architecture**: [ARCHITECTURE.md](ARCHITECTURE.md)
+- **Render Free Deployment**: [RENDER_DEPLOYMENT_GUIDE.md](RENDER_DEPLOYMENT_GUIDE.md)
+- **Docker / Linux VPS Deployment**: [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md)
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security Policy**: [SECURITY.md](SECURITY.md)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
+- **License**: GNU General Public License v3.0 ([LICENSE](LICENSE))
 - **Secret Rotation**: Generate a new `INTERNAL_API_TOKEN` (`openssl rand -hex 32`), update it simultaneously on both the backend and gateway environments, and restart both services.
