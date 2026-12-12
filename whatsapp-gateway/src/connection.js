@@ -7,14 +7,17 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
 import pino from 'pino';
-import { createAuthSyncManager, restoreAuthState } from './authSync.js';
+import { clearAuthState, createAuthSyncManager, restoreAuthState } from './authSync.js';
 import { getPollMessage, registerMessageHandler } from './messageHandler.js';
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 const AUTH_DIR = process.env.AUTH_DIR || './auth_info_baileys';
+const MAX_LOGGED_OUT_RECOVERIES = 3;
 
 let reconnectTimer = null;
 let reconnectAttempt = 0;
+let loggedOutRecoveryCount = 0;
+let handlingClose = false;
 let stopping = false;
 let currentSocket = null;
 let authSyncManager = null;
@@ -28,6 +31,68 @@ export function computeBackoffMs(attempt) {
   const base = Math.min(30000, 2000 * Math.pow(2, attempt));
   const jitter = Math.floor(Math.random() * 1000);
   return base + jitter;
+}
+
+export async function handleSocketClose({
+  code,
+  authDir = AUTH_DIR,
+  log = logger,
+  syncManager = authSyncManager,
+  clearFn = clearAuthState,
+  startFn = startWhatsApp,
+  backoffFn = computeBackoffMs,
+} = {}) {
+  if (stopping || handlingClose || reconnectTimer) {
+    return { scheduled: false, reason: 'already_handling_or_stopping' };
+  }
+  handlingClose = true;
+  try {
+    connectionState = 'closed';
+    log?.warn({ statusCode: code || 'unknown' }, 'WhatsApp connection closed');
+
+    if (code === DisconnectReason.loggedOut) {
+      syncManager?.cancel();
+      if (loggedOutRecoveryCount >= MAX_LOGGED_OUT_RECOVERIES) {
+        log?.error(
+          { attempts: loggedOutRecoveryCount },
+          'Max 401 logged-out recovery attempts reached. Stopping reconnect to prevent loop.'
+        );
+        return { scheduled: false, reason: 'max_logged_out_reached' };
+      }
+      const cleanup = await clearFn(authDir, log, { syncManager });
+      if (!cleanup?.cleared) {
+        log?.error(
+          { reason: cleanup?.reason },
+          'Failed to clear stale auth state after 401; halting reconnect.'
+        );
+        return { scheduled: false, reason: cleanup?.reason || 'cleanup_failed' };
+      }
+      loggedOutRecoveryCount += 1;
+    }
+
+    const delay = backoffFn(reconnectAttempt);
+    reconnectAttempt += 1;
+    log?.info({ delayMs: delay, attempt: reconnectAttempt }, 'Scheduling WhatsApp reconnect');
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      startFn().catch((err) => log?.error({ err }, 'Reconnect failed'));
+    }, delay);
+    return { scheduled: true, delayMs: delay };
+  } finally {
+    handlingClose = false;
+  }
+}
+
+export function _resetConnectionStateForTests() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  reconnectAttempt = 0;
+  loggedOutRecoveryCount = 0;
+  handlingClose = false;
+  stopping = false;
+  connectionState = 'disconnected';
 }
 
 export async function startWhatsApp() {
@@ -108,29 +173,13 @@ export async function startWhatsApp() {
     if (connection === 'open') {
       connectionState = 'open';
       reconnectAttempt = 0;
+      loggedOutRecoveryCount = 0;
       logger.info('WhatsApp linked and connected');
       authSyncManager?.scheduleSync();
     }
     if (connection === 'close') {
-      connectionState = 'closed';
       const code = lastDisconnect?.error?.output?.statusCode;
-      logger.warn({ statusCode: code || 'unknown' }, 'WhatsApp connection closed');
-      if (code === DisconnectReason.loggedOut) {
-        logger.error(
-          { authDir: AUTH_DIR },
-          'Session logged out. Remove auth directory and pair again.'
-        );
-        return;
-      }
-      if (!stopping && !reconnectTimer) {
-        const delay = computeBackoffMs(reconnectAttempt);
-        reconnectAttempt += 1;
-        logger.info({ delayMs: delay, attempt: reconnectAttempt }, 'Scheduling WhatsApp reconnect');
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          startWhatsApp().catch((err) => logger.error({ err }, 'Reconnect failed'));
-        }, delay);
-      }
+      await handleSocketClose({ code });
     }
   });
 

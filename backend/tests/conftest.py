@@ -142,7 +142,10 @@ class FakeCollection:
         return None
 
     async def delete_many(self, filt: dict):
+        before = len(self.docs)
         self.docs = [d for d in self.docs if not _matches(d, filt)]
+        deleted = before - len(self.docs)
+        return type("FakeDeleteResult", (), {"deleted_count": deleted})()
 
     async def count_documents(self, filt: dict):
         return sum(1 for d in self.docs if _matches(d, filt))

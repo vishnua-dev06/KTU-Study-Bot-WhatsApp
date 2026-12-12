@@ -4,7 +4,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { DisconnectReason } from '@whiskeysockets/baileys';
 import {
+  clearAuthState,
   createAuthSyncManager,
   isValidAuthFilename,
   pushAuthState,
@@ -25,7 +27,11 @@ import {
   sendResponses,
 } from '../src/messageHandler.js';
 import { sendTextToBackend } from '../src/backendClient.js';
-import { computeBackoffMs } from '../src/connection.js';
+import {
+  _resetConnectionStateForTests,
+  computeBackoffMs,
+  handleSocketClose,
+} from '../src/connection.js';
 import { startHealthServer } from '../src/healthServer.js';
 
 test('isPrivateUserMessage filters groups, broadcasts, and self', () => {
@@ -409,4 +415,84 @@ test('sendResponses delivers student notifications to recipient JIDs, deduplicat
   // Replay same notifications -> deduplicated by notification_id
   await sendResponses(fakeSock, '919999999999@s.whatsapp.net', backendResult, null);
   assert.equal(delivered.length, 3); // only admin text re-sent, not duplicate student notifications
+});
+
+test('clearAuthState cancels sync, removes local dir, and calls DELETE /internal/auth-state with retry', async () => {
+  process.env.INTERNAL_API_TOKEN = 'unit-token';
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'ktu-clear-'));
+  await writeFile(path.join(dir, 'creds.json'), JSON.stringify({ noiseKey: { public: 'abc' } }));
+
+  let cancelled = false;
+  let deleteCalls = 0;
+  const res = await clearAuthState(dir, null, {
+    backendUrl: 'https://ktu.onrender.com',
+    retryDelayMs: 5,
+    syncManager: { cancel: () => { cancelled = true; } },
+    fetchImpl: async (_url, opts) => {
+      assert.equal(opts.method, 'DELETE');
+      deleteCalls += 1;
+      if (deleteCalls === 1) return { ok: false, status: 503 };
+      return { ok: true, json: async () => ({ status: 'ok', deleted: 1 }) };
+    },
+  });
+
+  assert.equal(cancelled, true);
+  assert.equal(deleteCalls, 2);
+  assert.equal(res.cleared, true);
+  await assert.rejects(() => readFile(path.join(dir, 'creds.json'), 'utf8'));
+});
+
+test('handleSocketClose recovers from 401 loggedOut, prevents duplicate reconnects, and caps retries', async () => {
+  _resetConnectionStateForTests();
+  let clearCalls = 0;
+  let cancelCalls = 0;
+  let startCalls = 0;
+
+  const first = await handleSocketClose({
+    code: DisconnectReason.loggedOut,
+    syncManager: { cancel: () => { cancelCalls += 1; } },
+    clearFn: async () => {
+      clearCalls += 1;
+      return { cleared: true };
+    },
+    startFn: async () => {
+      startCalls += 1;
+    },
+    backoffFn: () => 20,
+  });
+  assert.equal(first.scheduled, true);
+  assert.equal(clearCalls, 1);
+  assert.equal(cancelCalls, 1);
+
+  // Duplicate close while timer is pending is ignored (single-flight)
+  const dup = await handleSocketClose({
+    code: DisconnectReason.loggedOut,
+    clearFn: async () => ({ cleared: true }),
+    startFn: async () => {},
+    backoffFn: () => 20,
+  });
+  assert.equal(dup.scheduled, false);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(startCalls, 1);
+
+  // Exceeding MAX_LOGGED_OUT_RECOVERIES (3) halts loop
+  for (let i = 0; i < 2; i++) {
+    await handleSocketClose({
+      code: DisconnectReason.loggedOut,
+      clearFn: async () => ({ cleared: true }),
+      startFn: async () => {},
+      backoffFn: () => 10,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const halted = await handleSocketClose({
+    code: DisconnectReason.loggedOut,
+    clearFn: async () => ({ cleared: true }),
+    startFn: async () => {},
+    backoffFn: () => 10,
+  });
+  assert.equal(halted.scheduled, false);
+  assert.equal(halted.reason, 'max_logged_out_reached');
+  _resetConnectionStateForTests();
 });

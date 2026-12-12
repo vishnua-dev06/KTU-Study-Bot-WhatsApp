@@ -236,6 +236,8 @@ def test_gridfs_upload_stream_download_duplicate_and_delete(fake_env, monkeypatc
 def test_auth_state_endpoints_validation_and_sync(fake_env):
     import base64
 
+    fake_db, _ = fake_env
+
     creds_b64 = base64.b64encode(b'{"noiseKey":{"public":"abc"}}').decode()
     key1_b64 = base64.b64encode(b'{"key":"v1"}').decode()
     key2_b64 = base64.b64encode(b'{"key":"v2"}').decode()
@@ -321,6 +323,25 @@ def test_auth_state_endpoints_validation_and_sync(fake_env):
         get2 = client.get("/internal/auth-state", headers=AUTH)
         names2 = {f["filename"] for f in get2.json()["files"]}
         assert names2 == {"creds.json", "pre-key-2.json"}
+
+        # Seed unrelated collection to confirm DELETE /internal/auth-state only touches whatsapp_auth
+        client.post(
+            "/internal/message",
+            headers=AUTH,
+            json={"platform_user_id": "911234567890@s.whatsapp.net", "text": "hi"},
+        )
+        assert len(fake_db.platform_users.docs) == 1
+
+        # DELETE without token -> 401
+        assert client.delete("/internal/auth-state").status_code == 401
+
+        # DELETE with token -> clears only whatsapp_auth
+        del_res = client.delete("/internal/auth-state", headers=AUTH)
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted"] == 2
+        assert len(fake_db.whatsapp_auth.docs) == 0
+        assert len(fake_db.platform_users.docs) == 1
+        assert client.get("/internal/auth-state", headers=AUTH).json()["files"] == []
 
 
 def test_waiting_students_notified_on_document_and_video_upload(fake_env):

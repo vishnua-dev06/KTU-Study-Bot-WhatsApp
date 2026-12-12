@@ -354,3 +354,13 @@ async def put_auth_state(
         )
     await db.whatsapp_auth.delete_many({"filename": {"$nin": list(seen_names)}})
     return {"status": "ok", "count": len(validated)}
+
+
+@app.delete("/internal/auth-state")
+async def delete_auth_state(authorization: str = Header(default="")):
+    authorize(authorization)
+    db = get_db()
+    res = await db.whatsapp_auth.delete_many({})
+    deleted = int(getattr(res, "deleted_count", 0))
+    logger.info("Cleared whatsapp_auth collection (%d document(s))", deleted)
+    return {"status": "ok", "deleted": deleted}

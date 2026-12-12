@@ -12,9 +12,10 @@
 - **Modified**:
   - `backend/app/config.py` — added `STORAGE_BACKEND` (`local` default, `gridfs` supported).
   - `backend/app/database/db.py` — added `whatsapp_auth` unique index and `get_gridfs_bucket()`.
-  - `backend/app/api/main.py` — added GridFS upload/streaming download, local fallback, and `GET`/`PUT /internal/auth-state`.
+  - `backend/app/api/main.py` — added GridFS upload/streaming download, local fallback, and `GET`/`PUT`/`DELETE /internal/auth-state`.
   - `backend/app/services/chatbot.py` — added `poll_reply()` (12-option chunking), 7 native poll menus, GridFS delete support, and `_fulfill_and_build_notifications()`.
-  - `whatsapp-gateway/src/connection.js` — wired `restoreAuthState()`, `authSyncManager`, `flushSync()`, and `getMessage` callback.
+  - `whatsapp-gateway/src/authSync.js` — MongoDB-backed auth restore, debounced/serialized sync, and `clearAuthState()` for `401` recovery.
+  - `whatsapp-gateway/src/connection.js` — wired `restoreAuthState()`, `authSyncManager`, `flushSync()`, `getMessage` callback, and `handleSocketClose()` single-flight `401` auto-recovery (capped at 3 consecutive recoveries).
   - `whatsapp-gateway/src/messageHandler.js` — added `sentPolls` (max 2,000), `sentNotifications` (max 2,000), poll sending with text fallback, and `resolvePollVoteValue()`.
   - `backend/tests/conftest.py`, `backend/tests/test_api_and_admin.py`, `backend/tests/test_conversation.py`, `whatsapp-gateway/test/gateway.test.js` — expanded test coverage.
   - `render.yaml`, `.env.example`, `README.md`, `RENDER_DEPLOYMENT_GUIDE.md`, `TEST_REPORT.md` — updated configuration and documentation.
@@ -23,7 +24,7 @@
 
 ## 2. Final Test Counts & Results (Mocked vs Real)
 - **Python (`.\.venv\Scripts\python.exe -m pytest -v backend/tests`)**: **18 passed** (real FastAPI `TestClient` + `data/` catalogue; **mocked** `FakeMongoDB` and `FakeGridFSBucket`).
-- **Node.js (`cd whatsapp-gateway && npm test`)**: **15 passed** (real Node.js ESM + `node:http` health server; **mocked** Baileys socket/poll crypto and `fetch`).
+- **Node.js (`cd whatsapp-gateway && npm test`)**: **17 passed** (real Node.js ESM + `node:http` health server; **mocked** Baileys socket/poll crypto and `fetch`).
 - **Syntax & Config**: `compileall` (exit 0), `node --check` on all 6 gateway files (exit 0), `render.yaml` YAML check (PASS), `npm ci --omit=dev --dry-run` (PASS).
 
 ---

@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const AUTH_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.json$/;
@@ -185,6 +185,44 @@ export async function pushAuthState(authDir, logger, deps = {}) {
 
   logger?.info({ fileCount: files.length }, 'Synced WhatsApp auth state to MongoDB');
   return { synced: true, count: files.length };
+}
+
+export async function clearAuthState(authDir, logger, deps = {}) {
+  const fetchImpl = deps.fetchImpl || fetch;
+  const retryDelayMs = deps.retryDelayMs ?? 500;
+
+  deps.syncManager?.cancel();
+
+  try {
+    await rm(authDir, { recursive: true, force: true });
+  } catch (err) {
+    logger?.warn({ err: err.message }, 'Failed to remove local auth directory');
+    return { cleared: false, reason: 'local_rm_failed' };
+  }
+
+  let base;
+  try {
+    base = validateBackendUrl(deps.backendUrl || process.env.BACKEND_URL);
+  } catch (err) {
+    logger?.warn({ err: err.message }, 'Skipping remote auth clear due to insecure BACKEND_URL');
+    return { cleared: false, reason: 'insecure_url' };
+  }
+
+  try {
+    await fetchWithRetry(
+      `${base}/internal/auth-state`,
+      { method: 'DELETE', headers: getAuthHeaders() },
+      fetchImpl,
+      3,
+      retryDelayMs
+    );
+  } catch (err) {
+    logger?.warn({ err: err.message }, 'Failed to clear remote WhatsApp auth state');
+    return { cleared: false, reason: 'remote_delete_failed' };
+  }
+
+  logger?.info('Cleared stale local and remote WhatsApp auth state');
+  return { cleared: true };
 }
 
 export function createAuthSyncManager(authDir, logger, deps = {}) {
